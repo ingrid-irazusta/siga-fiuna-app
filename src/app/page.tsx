@@ -16,7 +16,7 @@ import {
 } from "@/lib/firstUseDemo";
 import { isMissingAcademicText } from "@/lib/academicDataNormalization";
 import { getSupabase } from "@/lib/supabaseClient";
-import { loadFinalNotes } from "@/lib/finalNotesRepository";
+import { readOriginalNoteIndicators } from "@/lib/originalAcademicRead";
 import { computeFinalNoteKpis } from "@/lib/finalNotesModel";
 import { watchFinalNotes } from "@/lib/finalNotesUpdates";
 import { Session } from "@supabase/supabase-js";
@@ -146,7 +146,7 @@ async function computeNotasKpis(
 ): Promise<{ promedioStr: string; aprobadas: number; total: number; progresoPct: number; faltan: number; pendientesRevision: number; error: boolean; archiveWarning: boolean }> {
   try {
     const supabase = getSupabase();
-    const snapshot = await loadFinalNotes(supabase, userId);
+    const snapshot = await readOriginalNoteIndicators(supabase, userId);
 
     // Obtener la lista completa de materias desde la BD de malla (API interna)
     const materiasMallaSet = new Set<string>();
@@ -173,10 +173,11 @@ async function computeNotasKpis(
 
     // Fallback: si no se pudo obtener la malla, usar las materias que el usuario tiene en student_courses
     if (materiasMallaSet.size === 0) {
-      const { data: courses } = await supabase
+      const { data: courses, error: coursesError } = await supabase
         .from("student_courses")
         .select("materia")
         .eq("user_id", userId);
+      if (coursesError || !Array.isArray(courses)) throw new Error("No se pudo verificar la lista de materias para los indicadores.");
       for (const c of courses || []) materiasMallaSet.add(String(c.materia || ""));
     }
 

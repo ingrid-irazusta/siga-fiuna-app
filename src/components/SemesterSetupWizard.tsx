@@ -435,7 +435,6 @@ export default function SemesterSetupWizard({
 
         {step === "confirm" && (
           <div style={{ display: "grid", gap: 16 }}>
-            {!demoMode && <p role="alert">El cambio de ciclo está suspendido para proteger las evaluaciones existentes. Podés revisar el borrador, pero no se aplicará ningún cambio hasta aprobar el archivo seguro por ciclo.</p>}
             <div>
               <h3 style={{ margin: 0 }}>Confirmar nuevo ciclo</h3>
               <p style={{ margin: "7px 0 0", color: "var(--muted)" }}>
@@ -487,7 +486,7 @@ export default function SemesterSetupWizard({
 
             <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
               <button type="button" className="btn" disabled={savingCycle} onClick={() => setStep("summary")}>Volver</button>
-              <button type="button" className="btn btnPrimary" onClick={complete} disabled={!demoMode || !finalVerified || maintenance.isRestricted || savingCycle} title={maintenance.isRestricted ? maintenance.disabledMessage : undefined} style={{ opacity: demoMode && finalVerified && !maintenance.isRestricted && !savingCycle ? 1 : 0.55 }}>
+              <button type="button" className="btn btnPrimary" onClick={complete} disabled={!finalVerified || maintenance.isRestricted || savingCycle} title={maintenance.isRestricted ? maintenance.disabledMessage : undefined} style={{ opacity: finalVerified && !maintenance.isRestricted && !savingCycle ? 1 : 0.55 }}>
                 {savingCycle ? (demoMode ? "Finalizando demostración..." : "Configurando ciclo...") : (demoMode ? "Finalizar demostración" : "Comenzar nuevo ciclo")}
               </button>
             </div>

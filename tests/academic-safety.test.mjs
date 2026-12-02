@@ -6,7 +6,9 @@ import { PGlite } from '@electric-sql/pglite';
 
 const source=async path=>readFile(new URL(`../${path}`,import.meta.url),'utf8');
 const moduleURL=code=>'data:text/javascript;base64,'+Buffer.from(ts.transpileModule(code,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2020}}).outputText).toString('base64');
-const repoURL=moduleURL(await source('src/lib/academicPersistence.ts'));
+const notesURL=moduleURL(await source('src/lib/finalNotesModel.ts'));
+const originalsURL=moduleURL((await source('src/lib/originalAcademicRead.ts')).replace('"./finalNotesModel"',JSON.stringify(notesURL)));
+const repoURL=moduleURL((await source('src/lib/academicPersistence.ts')).replace('"./originalAcademicRead"',JSON.stringify(originalsURL)));
 const repo=await import(repoURL);
 const model=await import(moduleURL((await source('src/lib/processCompatibility.ts')).replace('"./academicPersistence"',JSON.stringify(repoURL))));
 const uid='10000000-0000-0000-0000-000000000001';
@@ -50,20 +52,18 @@ test('course patch includes only modified rows, rejects implicit removal and new
  assert.equal(repo.courseChanges([spaced],[{...spacedDraft,firma:'SI'}])[0].data.materia,' Física ');
  assert.deepEqual(repo.courseChanges([{...course,materia:''}],[{...draft,materia:''}]),[]);
 });
-test('connection failure, missing RPC and foreign snapshots never become empty successful loads',async()=>{
- for(const response of [{error:{message:'offline'},data:null},{error:null,data:null},{error:null,data:{user_id:other,courses:[],processes:[]}}]) {
-   await assert.rejects(repo.readAcademic({rpc:async()=>response},uid),/carga/);
- }
- await assert.rejects(repo.readAcademic({rpc:async()=>{throw new Error('network');}},uid),/network/);
+test('authentication failures never become empty successful loads',async()=>{
+ await assert.rejects(repo.readAcademic({auth:{getUser:async()=>({data:{user:null},error:{message:'offline'}})}},uid),/carga/);
+ await assert.rejects(repo.readAcademic({auth:{getUser:async()=>{throw new Error('network');}}},uid),/network/);
 });
 test('transport retries keep original payload even if draft changes',()=>{
  const a=repo.pendingRequest(null,[{kind:'course',id:id(1),expected:null,data:cdata()}]);
  assert.equal(repo.pendingRequest(a,[{kind:'course',id:id(2),expected:null,data:cdata('Otra')}]),a);
 });
-test('cycle entry point cannot invoke destructive RPC',async()=>{
+test('cycle retains its original RPC; CourseManager and Process have no direct destructive writes',async()=>{
  const code=await source('src/lib/configureNewCycle.ts');
  const body=code.slice(code.indexOf('export async function configureNewCycle('));
- assert.ok(body.includes('throw new Error')); assert.ok(!body.includes('.rpc('));
+ assert.ok(body.includes('supabase.rpc("configure_new_cycle"'));
  for(const file of ['src/components/CourseManager.tsx','src/app/proceso/page.tsx']) {
    const code=await source(file); assert.ok(!code.includes('.delete()')); assert.ok(!code.includes('.insert('));
  }

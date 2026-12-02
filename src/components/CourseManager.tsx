@@ -56,6 +56,7 @@ type CourseManagerProps = {
 
 const SEMESTER_OPTIONS = ["1°", "2°", "3°", "4°", "5°", "6°", "7°", "8°", "9°", "10°", "OPT", "COMPLE"];
 const EMPTY_SUGGESTIONS: SuggestionResponse = { ok: false, groups: [], missing: [], ambiguous: [] };
+const EMPTY_COURSES: CourseRow[] = [];
 
 type ExistingClass = {
   id: string;
@@ -219,7 +220,7 @@ function validateAndBuildPendingCourse(
 export default function CourseManager({
   mode,
   userId = "",
-  initialCourses = [],
+  initialCourses = EMPTY_COURSES,
   initialSchedule = [],
   loading = false,
   embedded = false,
@@ -231,6 +232,7 @@ export default function CourseManager({
   const isDraft = mode === "draft";
   const maintenance = useMaintenanceMode();
   const [writeReady, setWriteReady] = useState(false);
+  const [readingOriginals, setReadingOriginals] = useState(true);
   const [loadFailure, setLoadFailure] = useState("");
   const [savingCourses, setSavingCourses] = useState(false);
   const saveLock = useRef(false);
@@ -268,20 +270,22 @@ export default function CourseManager({
     activeOwner.current = userId;
     if (isDraft || !userId) return;
     let cancelled = false;
+    setReadingOriginals(true);
     setWriteReady(false);
     setLoadFailure("");
     baseline.current = [];
     pending.current = null;
     schedulePending.current = null;
     setCourses([]); setDraft([]); setEditing(false);
-    void readAcademic(getSupabase(), userId).then(snapshot => {
+    void readAcademic(getSupabase(), userId, false).then(snapshot => {
       if (cancelled) return;
       baseline.current = snapshot.courses;
       const rows = snapshot.courses.map(toCourseRow);
       setCourses(rows); setDraft(rows); setWriteReady(snapshot.writable);
-    }).catch(error => { if (!cancelled) setLoadFailure(error instanceof Error ? error.message : "Carga fallida. Guardado bloqueado."); });
+    }).catch(error => { if (!cancelled) setLoadFailure(error instanceof Error ? error.message : "Carga fallida. Guardado bloqueado."); })
+      .finally(() => { if (!cancelled) setReadingOriginals(false); });
     return () => { cancelled = true; };
-  }, [isDraft, userId]);
+  }, [isDraft, userId, initialCourses]);
 
   const activeQuery = activeAutocomplete === null
     ? ""
@@ -613,7 +617,7 @@ export default function CourseManager({
     newCourseSemester || newCourseName.trim() || newCourseFirma
   );
 
-  const content = loading ? <div className="muted">Cargando materias…</div> : (
+  const content = loading || (!isDraft && readingOriginals) ? <div className="muted">Cargando materias…</div> : loadFailure ? <p role="alert">{loadFailure}</p> : (
     <div className={isDraft ? "courseManagerDraft" : undefined} style={{ display: "grid", gap: 10 }}>
       {embedded && !isDraft && controls}
       {editsBlocked && <div className="muted" style={{ fontSize: 12 }}>{maintenance.disabledMessage}</div>}
@@ -716,7 +720,7 @@ export default function CourseManager({
       </div>
       {!isDraft && !(editing ? draft.length : courses.length) && <div className="muted">Aún no agregaste materias.</div>}
       {loadFailure && <p role="alert">{loadFailure}</p>}
-      {!isDraft && !writeReady && !loadFailure && <p>Guardado cerrado hasta verificar la carga e instalar el protocolo seguro.</p>}
+      {!isDraft && !writeReady && !loadFailure && <p>Modo temporal de solo lectura. Tus materias se conservan; la edición sigue en mantenimiento.</p>}
       {message && <div className="muted" role="status">{message}</div>}
       {embedded && isDraft && (
         <div className="draftCourseActions">

@@ -1,5 +1,40 @@
 # Persistencia académica: propuesta local para revisión
 
+## Estado temporal autorizado: recuperar visualización sin RPC nuevas
+
+Esta sección prevalece sobre las descripciones anteriores de bloqueo de ciclo y
+lectura exclusiva por RPC que se conservan abajo como diseño candidato.
+
+- Inicio consulta `student_notes` mediante `originalAcademicRead.ts`, manteniendo
+  las seis oportunidades y el cálculo compartido de indicadores. El lector v2 de
+  Notas Finales y sus escrituras pendientes no se modificaron.
+- CourseManager consulta `student_courses`; Proceso consulta además
+  `student_processes`, conserva ambas formas de identificador y registros sin
+  asociación actual. Ninguna consulta deduplica o escribe datos.
+- Se usa el cliente autenticado normal, filtro user_id y RLS, con comprobación de
+  usuario antes/después, paginación y errores explícitos. No se usa service_role.
+  Una lectura fallida o parcial no produce indicadores cero ni una lista vacía
+  exitosa. Las lecturas paginadas no constituyen una transacción multitabla;
+  cambios concurrentes requieren volver a consultar.
+- El snapshot temporal siempre devuelve writable=false. La edición ordinaria de
+  materias y Proceso permanece bloqueada. No hay retorno automático a tablas al
+  fallar una RPC: este es un modo temporal explícito, previo a instalar el modelo.
+- Por instrucción expresa, Nuevo Ciclo vuelve al cliente original del commit
+  8b48430 y se retira su suspensión adicional en el asistente. Conserva los controles
+  originales, incluida la condición de mantenimiento. Su RPC antigua mantiene el
+  riesgo destructivo auditado: no se ejecutó, no se modificó y no se certifica segura.
+- Horario, Exámenes y Malla no se modifican. Las restricciones del frontend no
+  revocan permisos a clientes antiguos; no hubo cambios de permisos en producción.
+
+Antes de activar el modelo nuevo, retirar explícitamente esta lectura temporal
+de Inicio y de academicPersistence y verificar todas las pantallas en el mismo
+corte. No publicar esta variante sobre un modelo nuevo ya activo: mostraría el
+origen anterior como vigente. La existencia de una RPC por sí sola no cambia modo.
+
+Pruebas: `node --test tests/original-readonly.test.mjs tests/academic-safety.test.mjs tests/final-notes-model.test.mjs`.
+Incluyen errores de lectura, sesión modificada, más de 500 filas, duplicados,
+ambas formas de ID histórico y conservación del protocolo v2 pendiente.
+
 Nada de este directorio fue ejecutado en Supabase. Está fuera de `migrations`:
 no instalar con `db push`, no concatenar con las fases de Notas Finales.
 No hay script que habilite el guardado. La compuerta empieza cerrada.

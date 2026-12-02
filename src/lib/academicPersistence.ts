@@ -1,23 +1,19 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { readOriginalRows } from "./originalAcademicRead";
 
 export type StoredRow = { id: string; user_id: string; [key: string]: unknown };
 export type AcademicSnapshot = { user_id: string; writable: boolean; courses: StoredRow[]; processes: StoredRow[] };
 export type AcademicChange = { kind: "course" | "process" | "class"; id: string; expected: StoredRow | null; data: Record<string, unknown> };
 export type AcademicRequest = { request_id: string; changes: AcademicChange[] };
 
-export async function readAcademic(client: SupabaseClient, userId: string): Promise<AcademicSnapshot> {
-  const { data, error } = await client.rpc("read_academic_records_v1");
-  if (error || !data || data.user_id !== userId || typeof data.writable !== "boolean" || !Array.isArray(data.courses) || !Array.isArray(data.processes)) {
-    throw new Error("No se pudo verificar la carga académica. Guardado bloqueado; no se sustituyeron tus datos.");
+export async function readAcademic(client: SupabaseClient, userId: string, includeProcesses = true): Promise<AcademicSnapshot> {
+  try {
+    const courses = await readOriginalRows(client, userId, "student_courses");
+    const processes = includeProcesses ? await readOriginalRows(client, userId, "student_processes") : [];
+    return { user_id: userId, writable: false, courses, processes };
+  } catch (error) {
+    throw new Error("No se pudo verificar la carga academica. Guardado bloqueado. " + (error instanceof Error ? error.message : ""));
   }
-  for (const rows of [data.courses, data.processes]) {
-    const ids = new Set<string>();
-    for (const row of rows) {
-      if (!row || typeof row.id !== "string" || row.user_id !== userId || ids.has(row.id)) throw new Error("Respuesta académica inconsistente. Guardado bloqueado.");
-      ids.add(row.id);
-    }
-  }
-  return data;
 }
 
 export async function writeAcademic(client: SupabaseClient, request: AcademicRequest) {

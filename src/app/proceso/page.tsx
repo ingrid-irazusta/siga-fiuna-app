@@ -510,7 +510,7 @@ export default function ProcesoPage() {
 
   return (
     <div className="grid" style={{ gap: 14 }}>
-      {!writeReady && <p role="status">Lectura disponible. Guardado cerrado hasta autorizar e instalar el protocolo seguro.</p>}
+      {!writeReady && <p role="status">Modo temporal de solo lectura. Tus evaluaciones se conservan; la edición sigue en mantenimiento.</p>}
       {items.filter(it => it.warning).map(it => <p role="alert" key={it.id}>{it.nombre}: {it.warning}</p>)}
       {processSaveError && (
         <div
