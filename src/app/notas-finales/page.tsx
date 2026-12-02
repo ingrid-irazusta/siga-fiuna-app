@@ -3,9 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, Fragment } from "react";
 import { getSupabase } from "../../lib/supabaseClient";
 import Card from "../../components/Card";
+import { attachCurriculum, buildChanges, computeFinalNoteKpis, sameSavedNotes, visibleOpportunities, type DisplayNote, type FinalNote } from "../../lib/finalNotesModel";
+import { loadFinalNotes, saveFinalNotes, loadNoteHistory, restoreNoteChange, type NoteHistoryEntry } from "../../lib/finalNotesRepository";
+import { watchFinalNotes, notifyFinalNotesChanged } from "../../lib/finalNotesUpdates";
 
 const MALLA_CACHE_PREFIX = "fiuna_os_malla_cache_v1";
-const ATTEMPTS_PAGE_SIZE = 1000;
+
 
 interface Profile {
   carrera: string;
@@ -19,25 +22,8 @@ interface MallaItem {
   materia: string;
 }
 
-interface NotaRow {
-  id: string;
-  base: boolean;
-  semestre: number;
-  materia: string;
-  attempts: NoteAttempt[];
-  optativaNombre?: string;
-}
-
-interface NoteAttempt {
-  attemptNumber: number;
-  nota: string | number;
-}
-
-interface StudentNoteSavePayload {
-  materia: string;
-  optativa_nombre: string | null;
-  attempts: Array<{ attempt_number: number; nota: number }>;
-}
+type NotaRow = DisplayNote;
+type NoteAttempt = FinalNote["attempts"][number];
 
 interface MallaCacheKeyParams {
   carrera: string;
@@ -45,21 +31,14 @@ interface MallaCacheKeyParams {
   intensificacion: string;
 }
 
-interface KPIs {
-  promedio: string;
-  aprobadas: number;
-  total: number;
-  progresoPct: number;
-}
-
-type EstadoType = "PENDIENTE" | "APROBADO" | "AUN NO";
+type EstadoType = "SIN NOTAS" | "APROBADO" | "SIN APROBACIÓN REGISTRADA";
 type SaveStatus = "idle" | "saving" | "saved" | "error";
 
 function normText(s: string | null | undefined): string {
   return String(s || "").trim().toLowerCase().replace(/\s+/g, " ");
 }
 
-function safeParse<T = any>(raw: string | null): T | null {
+function safeParse<T = unknown>(raw: string | null): T | null {
   try {
     return JSON.parse(raw || "") as T;
   } catch {
@@ -67,14 +46,17 @@ function safeParse<T = any>(raw: string | null): T | null {
   }
 }
 
-function prepareMallaItems(items: any[]): MallaItem[] {
+function prepareMallaItems(items: unknown[]): MallaItem[] {
   const seen = new Set<string>();
 
   const prepared = items
-    .map((it: any) => ({
+    .map((value) => {
+      const it = (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
+      return ({
       semestre: Number(it?.semestre) || 0,
       materia: String(it?.materia || "").trim(),
-    }))
+      });
+    })
     .filter((item: MallaItem) => item.semestre > 0 && item.materia)
     .filter((item: MallaItem) => {
       const key = `${item.semestre}:${normText(item.materia)}`;
@@ -85,55 +67,6 @@ function prepareMallaItems(items: any[]): MallaItem[] {
 
   prepared.sort((a: MallaItem, b: MallaItem) => a.semestre - b.semestre);
   return prepared;
-}
-
-function validateUniqueNotePayloads(
-  payloads: StudentNoteSavePayload[]
-): { payloads: StudentNoteSavePayload[]; conflictingMaterias: string[] } {
-  const groups = new Map<string, StudentNoteSavePayload[]>();
-
-  for (const payload of payloads) {
-    const key = normText(payload.materia);
-    const group = groups.get(key);
-    if (group) group.push(payload);
-    else groups.set(key, [payload]);
-  }
-
-  const uniquePayloads: StudentNoteSavePayload[] = [];
-  const conflictingMaterias: string[] = [];
-
-  for (const group of groups.values()) {
-    const first = group[0];
-    if (group.length === 1) {
-      uniquePayloads.push(first);
-      continue;
-    }
-
-    const signatures = new Set(
-      group.map((payload) =>
-        JSON.stringify([
-          normText(payload.materia),
-          payload.attempts,
-          payload.optativa_nombre,
-        ])
-      )
-    );
-
-    if (signatures.size === 1) {
-      uniquePayloads.push(first);
-      if (process.env.NODE_ENV === "development") {
-        console.warn("Notas Finales: materias duplicadas idénticas eliminadas", {
-          materia: first.materia,
-          duplicadosEliminados: group.length - 1,
-        });
-      }
-      continue;
-    }
-
-    conflictingMaterias.push(first.materia);
-  }
-
-  return { payloads: uniquePayloads, conflictingMaterias };
 }
 
 async function loadProfileFromDB(userId: string): Promise<Profile | null> {
@@ -160,29 +93,6 @@ async function loadProfileFromDB(userId: string): Promise<Profile | null> {
   }
 }
 
-async function loadAllNoteAttempts(userId: string): Promise<{ data: any[]; error: any | null }> {
-  const supabase = getSupabase();
-  const allAttempts: any[] = [];
-
-  for (let from = 0; ; from += ATTEMPTS_PAGE_SIZE) {
-    const { data, error } = await supabase
-      .from("student_note_attempts")
-      .select("materia,attempt_number,nota")
-      .eq("user_id", userId)
-      .order("materia", { ascending: true })
-      .order("attempt_number", { ascending: true })
-      .range(from, from + ATTEMPTS_PAGE_SIZE - 1);
-
-    if (error) return { data: [], error };
-
-    const page = Array.isArray(data) ? data : [];
-    allAttempts.push(...page);
-    if (page.length < ATTEMPTS_PAGE_SIZE) break;
-  }
-
-  return { data: allAttempts, error: null };
-}
-
 function usaIntensificacion(carrera: string, plan: string): boolean {
   return carrera === "Ingeniería Electrónica" && plan === "2023";
 }
@@ -198,109 +108,25 @@ function mallaCacheKey({
     : baseKey;
 }
 
-function validAttempts(attempts: NoteAttempt[] | undefined): Array<{ attemptNumber: number; nota: number }> {
-  const byNumber = new Map<number, number>();
-  for (const attempt of attempts || []) {
-    const attemptNumber = Number(attempt.attemptNumber);
-    const nota = Number(attempt.nota);
-    if (
-      Number.isInteger(attemptNumber) &&
-      attemptNumber > 0 &&
-      Number.isFinite(nota) &&
-      nota >= 1 &&
-      nota <= 5
-    ) {
-      byNumber.set(attemptNumber, nota);
-    }
-  }
-  return Array.from(byNumber, ([attemptNumber, nota]) => ({ attemptNumber, nota }))
-    .sort((a, b) => a.attemptNumber - b.attemptNumber);
+function validAttempts(attempts: NoteAttempt[] | undefined): NoteAttempt[] {
+  return [...(attempts || [])].sort((a, b) => a.attemptNumber - b.attemptNumber);
 }
-
 function estadoFromNotas(attempts: NoteAttempt[]): EstadoType {
-  const vals = validAttempts(attempts).map((attempt) => attempt.nota);
-
-  if (!vals.length) return "PENDIENTE";
-  if (vals.some((v) => v >= 2)) return "APROBADO";
-  if (vals.some((v) => v === 1)) return "AUN NO";
-  return "PENDIENTE";
+  if (attempts.some(a => a.nota >= 2)) return "APROBADO";
+  return attempts.length ? "SIN APROBACIÓN REGISTRADA" : "SIN NOTAS";
+}
+function attemptValue(attempts: NoteAttempt[], n: number): number | string {
+  return attempts.find(a => a.attemptNumber === n)?.nota ?? "";
+}
+function visibleAttemptNumbers(attempts: NoteAttempt[]): number[] {
+  return visibleOpportunities(attempts);
 }
 
-function clampNotaInput(v: string | number): string | number {
-  if (v === "") return "";
-  const n = Number(v);
-  if (Number.isNaN(n)) return "";
-  const i = Math.round(n);
-  if (i < 1) return 1;
-  if (i > 5) return 5;
-  return i;
-}
-
-function notasRowAll(r: NotaRow | undefined): number[] {
-  return r ? validAttempts(r.attempts).map((attempt) => attempt.nota) : [];
-}
-
-function attemptValue(attempts: NoteAttempt[], attemptNumber: number): string | number {
-  return attempts.find((attempt) => attempt.attemptNumber === attemptNumber)?.nota ?? "";
-}
-
-function updateAttempt(
-  attempts: NoteAttempt[],
-  attemptNumber: number,
-  nextValue: string | number
-): NoteAttempt[] {
-  const withoutCurrent = attempts.filter((attempt) => attempt.attemptNumber !== attemptNumber);
-  if (nextValue === "") return withoutCurrent.sort((a, b) => a.attemptNumber - b.attemptNumber);
-
-  const nota = Number(nextValue);
-  const withCurrent = [...withoutCurrent, { attemptNumber, nota }];
-  if (nota >= 2) {
-    return withCurrent
-      .filter((attempt) => attempt.attemptNumber <= attemptNumber)
-      .sort((a, b) => a.attemptNumber - b.attemptNumber);
-  }
-  return withCurrent.sort((a, b) => a.attemptNumber - b.attemptNumber);
-}
-
-function visibleAttemptNumbers(attempts: NoteAttempt[], isEditing: boolean): number[] {
-  const stored = validAttempts(attempts);
-  if (!isEditing) return stored.map((attempt) => attempt.attemptNumber);
-
-  const firstPass = stored.find((attempt) => attempt.nota >= 2)?.attemptNumber;
-  const lastStored = stored.length ? stored[stored.length - 1].attemptNumber : 0;
-  if (firstPass) {
-    return Array.from({ length: Math.max(firstPass, lastStored) }, (_, index) => index + 1);
-  }
-
-  let visibleCount = Math.max(3, Math.ceil(Math.max(lastStored, 1) / 3) * 3);
-  const byNumber = new Map(stored.map((attempt) => [attempt.attemptNumber, attempt.nota]));
-  const currentBlockIsFullOfOnes = Array.from(
-    { length: visibleCount },
-    (_, index) => byNumber.get(index + 1) === 1
-  ).every(Boolean);
-  if (currentBlockIsFullOfOnes) visibleCount += 3;
-
-  return Array.from({ length: visibleCount }, (_, index) => index + 1);
-}
-
-function legacyAttempts(row: any): NoteAttempt[] {
-  const attempts: NoteAttempt[] = [];
-  for (let attemptNumber = 1; attemptNumber <= 6; attemptNumber += 1) {
-    const raw = row?.[`nota${attemptNumber}`];
-    if (raw === null || typeof raw === "undefined" || raw === "") continue;
-    const nota = Number(raw);
-    if (Number.isFinite(nota) && nota >= 1 && nota <= 5) {
-      attempts.push({ attemptNumber, nota });
-    }
-  }
-  return attempts;
-}
-
-function mergeAttemptSources(legacy: NoteAttempt[], current: NoteAttempt[]): NoteAttempt[] {
-  const merged = new Map<number, NoteAttempt>();
-  for (const attempt of legacy) merged.set(attempt.attemptNumber, attempt);
-  for (const attempt of current) merged.set(attempt.attemptNumber, attempt);
-  return Array.from(merged.values()).sort((a, b) => a.attemptNumber - b.attemptNumber);
+function historyStateLabel(state: Record<string, unknown> | null): string {
+  if (!state) return "El registro todavía no existía.";
+  const attempts = Array.isArray(state.attempts) ? state.attempts as Record<string, unknown>[] : [];
+  const grades = attempts.map(a => `${a.attempt_number}ª oportunidad: ${a.nota}${a.deleted_at ? " (eliminada explícitamente)" : ""}`).join("; ");
+  return `${state.materia || "Materia sin identificar"}${state.optativa_nombre ? ` · Optativa: ${state.optativa_nombre}` : ""}. ${grades || "Sin notas."}`;
 }
 
 async function readMallaMaterias(
@@ -311,7 +137,7 @@ async function readMallaMaterias(
   try {
     const cacheKey = mallaCacheKey({ carrera, plan, intensificacion });
     const raw = localStorage.getItem(cacheKey);
-    const parsed = (safeParse<{ items?: any[] }>(raw) || {}) as { items?: any[] };
+    const parsed = safeParse<{ items?: unknown[] }>(raw) || {};
     const cachedItems = Array.isArray(parsed.items) ? parsed.items : [];
 
     if (cachedItems.length > 0) {
@@ -345,49 +171,6 @@ async function readMallaMaterias(
   }
 }
 
-function buildBaseRows(mallaItems: MallaItem[]): NotaRow[] {
-  return mallaItems.map((it) => ({
-    id: `base:${it.semestre}:${normText(it.materia)}`,
-    base: true,
-    semestre: it.semestre,
-    materia: it.materia,
-    attempts: [],
-  }));
-}
-
-function mergeKeepNotas(existingRows: NotaRow[], baseRows: NotaRow[]): NotaRow[] {
-  const byKey = new Map<string, NotaRow>();
-
-  for (const r of existingRows || []) {
-    const key = `base:${Number(r.semestre) || 0}:${normText(r.materia)}`;
-    if (!byKey.has(key)) byKey.set(key, r);
-  }
-
-  const merged: NotaRow[] = [];
-
-  for (const b of baseRows) {
-    const key = `base:${Number(b.semestre) || 0}:${normText(b.materia)}`;
-    const prev = byKey.get(key);
-
-    if (prev) {
-      merged.push({
-        ...b,
-        attempts: prev.attempts,
-        optativaNombre: prev.optativaNombre ?? "",
-      });
-    } else {
-      merged.push(b);
-    }
-  }
-
-  merged.sort((a, b) => {
-    if ((a.semestre || 0) !== (b.semestre || 0)) return (a.semestre || 0) - (b.semestre || 0);
-    return String(a.materia || "").localeCompare(String(b.materia || ""));
-  });
-
-  return merged;
-}
-
 export default function NotasFinalesPage() {
   const [userId, setUserId] = useState<string>("");
   const [profile, setProfile] = useState<Profile>({
@@ -397,7 +180,6 @@ export default function NotasFinalesPage() {
     intensificacion: "",
   });
   const [rows, setRows] = useState<NotaRow[]>([]);
-  const [totalMalla, setTotalMalla] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [notesReady, setNotesReady] = useState(false);
 
@@ -405,6 +187,15 @@ export default function NotasFinalesPage() {
   const [savingAll, setSavingAll] = useState(false);
   const [globalSaveStatus, setGlobalSaveStatus] = useState<SaveStatus>("idle");
   const [attemptsLoadComplete, setAttemptsLoadComplete] = useState(false);
+  const [baseline, setBaseline] = useState<NotaRow[]>([]);
+  const [confirmedNotes, setConfirmedNotes] = useState<FinalNote[]>([]);
+  const [draftConflict, setDraftConflict] = useState(false);
+  const [history, setHistory] = useState<{ noteId: string; entries: NoteHistoryEntry[]; verified: boolean } | null>(null);
+  const loadedUser = useRef("");
+  const editingRef = useRef(false);
+  useEffect(() => { editingRef.current = isEditing; }, [isEditing]);
+  const [notice, setNotice] = useState("");
+  const [curriculum, setCurriculum] = useState<MallaItem[]>([]);
   const notesLoadRequestRef = useRef(0);
 
   useEffect(() => {
@@ -469,7 +260,7 @@ export default function NotasFinalesPage() {
           },
           (payload) => {
             if (!cancelled && payload.new) {
-              const newProfile = payload.new as any;
+              const newProfile = payload.new as Partial<Profile>;
               const carrera = String(newProfile.carrera || "").trim();
               const plan =
                 newProfile.malla === "2013" || newProfile.malla === "2023"
@@ -497,108 +288,89 @@ export default function NotasFinalesPage() {
   }, [userId]);
 
   const loadNotasFinales = useCallback(async () => {
-    const loadRequestId = notesLoadRequestRef.current + 1;
-    notesLoadRequestRef.current = loadRequestId;
-
-    if (!profile.carrera || !userId) {
-      setAttemptsLoadComplete(false);
-      return;
-    }
-
-    setLoading(true);
-    setNotesReady(false);
+    const request = ++notesLoadRequestRef.current;
     setAttemptsLoadComplete(false);
-
-    const mallaItems = await readMallaMaterias(
-      profile.carrera,
-      profile.malla,
-      profile.intensificacion
-    );
-    if (loadRequestId !== notesLoadRequestRef.current) return;
-    setTotalMalla(mallaItems.length);
-
-    const baseRows = buildBaseRows(mallaItems);
-
-    let loaded: NotaRow[] = [];
-
+    setNotesReady(false);
+    setIsEditing(false);
+    setRows([]);
+    setBaseline([]);
+    setConfirmedNotes([]);
+    setDraftConflict(false);
+    setHistory(null);
+    loadedUser.current = userId;
+    if (!userId) { setLoading(false); return; }
+    setLoading(true);
     try {
-      const supabase = getSupabase();
-
-      const [legacyResult, attemptsResult] = await Promise.all([
-        supabase
-          .from("student_notes")
-          .select("id,materia,nota1,nota2,nota3,nota4,nota5,nota6,optativa_nombre")
-          .eq("user_id", userId),
-        loadAllNoteAttempts(userId),
+      const [snapshot, items] = await Promise.all([
+        loadFinalNotes(getSupabase(), userId),
+        profile.carrera ? readMallaMaterias(profile.carrera, profile.malla, profile.intensificacion) : Promise.resolve([]),
       ]);
-
-      if (legacyResult.error) throw legacyResult.error;
-
-      const attemptsByMateria = new Map<string, NoteAttempt[]>();
-      if (!attemptsResult.error && Array.isArray(attemptsResult.data)) {
-        for (const attempt of attemptsResult.data as any[]) {
-          const key = normText(String(attempt.materia || ""));
-          const current = attemptsByMateria.get(key) || [];
-          current.push({
-            attemptNumber: Number(attempt.attempt_number),
-            nota: Number(attempt.nota),
-          });
-          attemptsByMateria.set(key, current);
-        }
-        if (loadRequestId === notesLoadRequestRef.current) {
-          setAttemptsLoadComplete(true);
-        }
-      } else if (attemptsResult.error && process.env.NODE_ENV === "development") {
-        console.warn(
-          "Notas Finales: student_note_attempts no disponible; se usa el fallback legacy.",
-          attemptsResult.error
-        );
-      }
-
-      if (Array.isArray(legacyResult.data)) {
-        loaded = legacyResult.data.map((d: any) => {
-          const materia = String(d.materia || "").trim();
-          const key = normText(materia);
-          const baseMatch = baseRows.find((b) => normText(b.materia) === key);
-
-          return {
-            id: String(d.id),
-            base: !!baseMatch,
-            semestre: baseMatch ? baseMatch.semestre : 0,
-            materia,
-            attempts: mergeAttemptSources(
-              legacyAttempts(d),
-              attemptsByMateria.get(key) || []
-            ),
-            ...(d.optativa_nombre ? { optativaNombre: d.optativa_nombre } : {}),
-          };
-        });
-      }
-    } catch (err) {
-      console.error("Error reading notes from DB:", err);
-      if (loadRequestId === notesLoadRequestRef.current) {
-        setAttemptsLoadComplete(false);
-      }
+      if (request !== notesLoadRequestRef.current) return;
+      const display = attachCurriculum(snapshot.notes, items);
+      setRows(display);
+      setBaseline(display);
+      setConfirmedNotes(snapshot.notes);
+      setCurriculum(items);
+      setAttemptsLoadComplete(snapshot.writable);
+      setNotesReady(true);
+      setNotice(snapshot.archiveWarning ? "El archivo histórico requiere revisión. Se muestran las notas vigentes; el guardado está bloqueado." : snapshot.writable ? "" : "Consulta disponible. El guardado permanece en mantenimiento.");
+    } catch {
+      if (request === notesLoadRequestRef.current) setNotice("No se pudieron cargar las notas completas. Recargá la página; no se habilitó el guardado.");
+    } finally {
+      if (request === notesLoadRequestRef.current) setLoading(false);
     }
-
-    if (loadRequestId !== notesLoadRequestRef.current) return;
-
-    const merged = mergeKeepNotas(loaded, baseRows);
-
-    setRows(merged);
-    setLoading(false);
-    setNotesReady(true);
   }, [profile.carrera, profile.malla, profile.intensificacion, userId]);
 
   useEffect(() => {
-    loadNotasFinales();
-  }, [loadNotasFinales]);
+    if (editingRef.current && loadedUser.current === userId) {
+      setDraftConflict(true);
+      setNotice("Cambió tu perfil académico. El borrador se conserva; cancelá la edición y recargá antes de guardar.");
+      return;
+    }
+    void loadNotasFinales();
+  }, [loadNotasFinales, userId]);
+
+  useEffect(() => {
+    if (!userId || savingAll) return;
+    let cancelled = false;
+    let running = false;
+    const refresh = async () => {
+      if (running) return;
+      running = true;
+      try {
+        const snapshot = await loadFinalNotes(getSupabase(), userId);
+        if (cancelled) return;
+        setConfirmedNotes(snapshot.notes);
+        setNotesReady(true);
+        setAttemptsLoadComplete(snapshot.writable);
+        if (isEditing) {
+          if (!sameSavedNotes(baseline, snapshot.notes)) {
+            setDraftConflict(true);
+            setNotice("Hay notas guardadas más recientes. Tu borrador no se reemplazó. Cancelá la edición para revisar los cambios; no se puede guardar sobre una versión anterior.");
+          }
+        } else {
+          const display = attachCurriculum(snapshot.notes, curriculum);
+          if (!sameSavedNotes(baseline, snapshot.notes)) { setRows(display); setBaseline(display); }
+          setNotice(snapshot.archiveWarning ? "El archivo histórico requiere revisión. Estas son las notas vigentes; el guardado permanece bloqueado." : snapshot.writable ? "" : "Consulta disponible. El guardado permanece en mantenimiento.");
+        }
+        if (snapshot.archiveWarning) setNotice("El archivo histórico requiere revisión. No se sustituyeron las notas vigentes. El guardado permanece bloqueado y el borrador se conserva.");
+      } catch {
+        if (!cancelled) {
+          setNotesReady(false);
+          setAttemptsLoadComplete(false);
+          setNotice("No se pudo actualizar la consulta. Lo visible es la última lectura o tu borrador, no un estado vigente verificado. No se usó el archivo histórico.");
+        }
+      } finally { running = false; }
+    };
+    const stop = watchFinalNotes(userId, () => { void refresh(); });
+    return () => { cancelled = true; stop(); };
+  }, [userId, isEditing, savingAll, baseline, curriculum]);
 
   const semestres = useMemo(() => {
     const s = new Set<number>();
 
     for (const r of rows) {
-      if (Number(r.semestre) > 0) s.add(Number(r.semestre));
+      s.add(Number(r.semestre));
     }
 
     const arr = Array.from(s).sort((a: number, b: number) => a - b);
@@ -606,75 +378,28 @@ export default function NotasFinalesPage() {
   }, [rows]);
 
   const saveAllNotesToDB = async () => {
-    if (!attemptsLoadComplete) {
-      setGlobalSaveStatus("error");
-      alert("No se pudieron cargar todas las oportunidades. Recarga la página antes de guardar.");
-      return;
-    }
-
-    if (!userId || !profile.carrera) {
-      setGlobalSaveStatus("error");
-      alert("No se pudo guardar: falta usuario o carrera.");
-      return;
-    }
-
-    setSavingAll(true);
-    setGlobalSaveStatus("saving");
-
+    if (!attemptsLoadComplete || draftConflict || savingAll || !userId) return;
+    let submitted = false;
     try {
-      const validRows = rows.filter((r) => {
-        const materia = String(r.materia || "").trim();
-        return Boolean(materia);
-      });
-
-      const candidatePayloads: StudentNoteSavePayload[] = validRows.map((r) => ({
-        materia: r.materia,
-        optativa_nombre: r.optativaNombre || null,
-        attempts: validAttempts(r.attempts).map((attempt) => ({
-          attempt_number: attempt.attemptNumber,
-          nota: attempt.nota,
-        })),
-      }));
-
-      const { payloads, conflictingMaterias } =
-        validateUniqueNotePayloads(candidatePayloads);
-
-      if (conflictingMaterias.length > 0) {
-        setGlobalSaveStatus("error");
-        alert(
-          "Se encontraron materias repetidas con notas diferentes. " +
-          "Revise las filas duplicadas antes de guardar.\n\n" +
-          "Materia:\n" +
-          conflictingMaterias.map((materia) => `- ${materia}`).join("\n")
-        );
-        return;
-      }
-
-      const supabase = getSupabase();
-      const { error } = await supabase.rpc("save_student_note_attempts", {
-        p_rows: payloads,
-      });
-
-      if (error) throw error;
-
-      window.dispatchEvent(new CustomEvent("notasUpdated", { detail: { userId } }));
-
+      const changes = buildChanges(baseline, rows, () => crypto.randomUUID());
+      if (!changes.length) { setIsEditing(false); return; }
+      const deletions = changes.flatMap(c => c.operations).filter(o => o.kind === "delete").length;
+      if (deletions && !window.confirm(`Vas a eliminar explícitamente ${deletions} oportunidad(es). Quedarán en el historial. ¿Confirmás?`)) return;
+      const reason = window.prompt("Motivo del registro o corrección (queda en el historial):");
+      if (!reason?.trim()) return;
+      setSavingAll(true);
+      setGlobalSaveStatus("saving");
+      submitted = true;
+      await saveFinalNotes(getSupabase(), { request_id: crypto.randomUUID(), reason: reason.trim(), changes });
+      notifyFinalNotesChanged(userId);
+      await loadNotasFinales();
       setGlobalSaveStatus("saved");
-      setIsEditing(false);
-
-      setTimeout(() => {
-        setGlobalSaveStatus("idle");
-      }, 2200);
-    } catch (err) {
-      console.error("Error saving all notes:", err);
+    } catch (error) {
       setGlobalSaveStatus("error");
-      alert(
-        "No se pudieron guardar las notas:\n" +
-        (err instanceof Error ? err.message : JSON.stringify(err))
-      );
-    } finally {
-      setSavingAll(false);
-    }
+      setNotice(error instanceof Error ? error.message : "El guardado no fue confirmado. Recargá para verificar el estado antes de volver a editar.");
+      // Preserve the draft, but prevent retries with a potentially stale baseline.
+      if (submitted) { setAttemptsLoadComplete(false); setDraftConflict(true); }
+    } finally { setSavingAll(false); }
   };
 
   const handleCancelEdit = async () => {
@@ -683,61 +408,48 @@ export default function NotasFinalesPage() {
     await loadNotasFinales();
   };
 
-  const kpis = useMemo((): KPIs => {
-    const todasLasNotas: number[] = [];
-    const aprobadaByMateria = new Map<string, boolean>();
-    const baseSet = new Set<string>();
+  const kpis = useMemo(() => {
+    const values = computeFinalNoteKpis(confirmedNotes, curriculum.map(c => c.materia));
+    return { ...values, promedio: values.promedioStr };
+  }, [confirmedNotes, curriculum]);
 
-    for (const r of rows) {
-      const matKey = normText(r.materia);
-      if (!matKey) continue;
-
-      if (r.base) baseSet.add(matKey);
-
-      const vals = notasRowAll(r);
-
-      for (const v of vals) todasLasNotas.push(v);
-
-      if (vals.some((v) => v >= 2)) {
-        aprobadaByMateria.set(matKey, true);
-      }
-    }
-
-    const promedio = todasLasNotas.length
-      ? todasLasNotas.reduce((a, b) => a + b, 0) / todasLasNotas.length
-      : 0;
-
-    let aprobadas = 0;
-
-    for (const k of baseSet) {
-      if (aprobadaByMateria.get(k)) aprobadas += 1;
-    }
-
-    const total = totalMalla || baseSet.size || 0;
-    const progresoPct = total ? (aprobadas / total) * 100 : 0;
-
-    return {
-      promedio: promedio ? promedio.toFixed(2).replace(".", ",") : "0,00",
-      aprobadas,
-      total,
-      progresoPct,
-    };
-  }, [rows, totalMalla]);
-
-  const updateRow = (id: string, patch: Partial<NotaRow>) => {
-    if (!isEditing) return;
-    setRows((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+  const showHistory = async (id: string) => {
+    const request = notesLoadRequestRef.current;
+    try {
+      const result = await loadNoteHistory(getSupabase(), id);
+      if (request === notesLoadRequestRef.current) setHistory({ noteId: id, ...result });
+    } catch { if (request === notesLoadRequestRef.current) setNotice("No se pudo verificar el historial."); }
   };
 
-  const updateRowAttempt = (id: string, attemptNumber: number, value: string | number) => {
-    if (!isEditing) return;
-    setRows((prev) =>
-      prev.map((r) =>
-        r.id === id
-          ? { ...r, attempts: updateAttempt(r.attempts, attemptNumber, value) }
-          : r
-      )
-    );
+  const recover = async (entry: NoteHistoryEntry) => {
+    if (!history?.verified || isEditing || savingAll || !attemptsLoadComplete || !notesReady) return;
+    if (!window.confirm("Se recuperará el estado anterior al último cambio mediante una nueva revisión. El historial existente se conserva. ¿Continuar?")) return;
+    const reason = window.prompt("Motivo de la recuperación:");
+    if (!reason?.trim()) return;
+    setSavingAll(true);
+    try {
+      await restoreNoteChange(getSupabase(), entry.id, entry.revision, reason.trim());
+      notifyFinalNotesChanged(userId);
+      await loadNotasFinales();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Recuperación no confirmada. Recargá antes de reintentar.");
+      setAttemptsLoadComplete(false);
+      setNotesReady(false);
+    } finally { setSavingAll(false); }
+  };
+
+  const updateRow = (id: string, patch: Partial<NotaRow>) => {
+    if (!isEditing || savingAll) return;
+    setRows(prev => prev.map(r => r.id === id && !r.issues.length ? { ...r, ...patch } : r));
+  };
+  const updateRowAttempt = (id: string, number: number, value: string) => {
+    if (!isEditing || savingAll || !/^([1-5])?$/.test(value)) return;
+    setRows(prev => prev.map(r => {
+      if (r.id !== id || r.issues.length || !r.materia.trim()) return r;
+      const attempts = r.attempts.filter(a => a.attemptNumber !== number);
+      if (value !== "") attempts.push({ attemptNumber: number, nota: Number(value) });
+      return { ...r, attempts: attempts.sort((a,b) => a.attemptNumber - b.attemptNumber) };
+    }));
   };
 
   const focusByData = (rowIdx: number, attemptNumber: number) => {
@@ -763,7 +475,7 @@ export default function NotasFinalesPage() {
   };
 
   const addRow = (sem: number) => {
-    if (!isEditing) return;
+    if (!isEditing || savingAll) return;
 
     const id = `extra:${Date.now()}:${Math.random().toString(16).slice(2)}`;
 
@@ -776,6 +488,7 @@ export default function NotasFinalesPage() {
           semestre: sem,
           materia: "",
           attempts: [],
+          optativaNombre: null, revision: 0, persisted: false, issues: [],
         },
       ];
 
@@ -800,11 +513,6 @@ export default function NotasFinalesPage() {
             {globalSaveStatus === "error" && " · Error al guardar"}
             {globalSaveStatus === "saving" && " · Guardando..."}
           </span>
-          {!attemptsLoadComplete && notesReady && (
-            <span className="nfLoadWarning" role="alert">
-              No se pudieron cargar todas las oportunidades. Recarga la página antes de guardar.
-            </span>
-          )}
         </div>
 
         <div className="nfStickyButtons">
@@ -813,7 +521,7 @@ export default function NotasFinalesPage() {
               type="button"
               className="btnSoft primary"
               onClick={() => setIsEditing(true)}
-              disabled={loading || !notesReady}
+              disabled={loading || !notesReady || !attemptsLoadComplete}
             >
               ✏️ Editar notas
             </button>
@@ -827,7 +535,7 @@ export default function NotasFinalesPage() {
                 type="button"
                 className="btnSoft primary"
                 onClick={saveAllNotesToDB}
-                disabled={savingAll || !attemptsLoadComplete}
+                disabled={savingAll || !attemptsLoadComplete || draftConflict || !notesReady}
                 title={
                   !attemptsLoadComplete
                     ? "No se pudieron cargar todas las oportunidades. Recarga la página antes de guardar."
@@ -841,22 +549,25 @@ export default function NotasFinalesPage() {
         </div>
       </div>
 
+      {notice && <div className="nfLoadWarning" role="status">{notice}</div>}
+      {kpis.pendientesRevision > 0 && <div className="nfLoadWarning">{kpis.pendientesRevision} registro(s) histórico(s) pendientes de revisión. Sus notas se conservan; no se asignan automáticamente a materias de la malla. El promedio incluye todas las notas; las aprobaciones requieren identificación sin conflictos.</div>}
       <Card className="nfKpiCard">
+        <div className="muted">Indicadores de notas guardadas. {isEditing && "Los cambios del borrador no están incluidos."} Las aprobaciones manuales de Malla se mantienen independientes.</div>
         <div className="nfKpis">
           <div className="nfKpi">
-            <div className="nfKpiValue">{kpis.promedio}</div>
-            <div className="nfKpiLabel">Promedio General</div>
+            <div className="nfKpiValue">{notesReady ? kpis.promedio : "—"}</div>
+            <div className="nfKpiLabel">Promedio de notas guardadas</div>
           </div>
 
           <div className="nfKpi">
             <div className="nfKpiValue">
-              {kpis.aprobadas}/{kpis.total}
+              {notesReady ? `${kpis.aprobadas}/${kpis.total}` : "—"}
             </div>
-            <div className="nfKpiLabel">Materias Aprobadas</div>
+            <div className="nfKpiLabel">Aprobaciones con nota registrada</div>
           </div>
 
           <div className="nfKpi">
-            <div className="nfKpiValue">{kpis.progresoPct.toFixed(2).replace(".", ",")}%</div>
+            <div className="nfKpiValue">{notesReady ? `${kpis.progresoPct.toFixed(2).replace(".", ",")}%` : "—"}</div>
             <div className="nfKpiLabel">Progreso</div>
           </div>
         </div>
@@ -864,10 +575,25 @@ export default function NotasFinalesPage() {
         <div className="nfProgress">
           <div
             className="nfProgressBar"
-            style={{ width: `${Math.min(100, Math.max(0, kpis.progresoPct))}%` }}
+            style={{ width: `${notesReady ? Math.min(100, Math.max(0, kpis.progresoPct)) : 0}%` }}
           />
         </div>
       </Card>
+
+      {history && <Card>
+        <h3>Historial de cambios</h3>
+        <p>{history.verified ? "Cadena de revisiones consistente con el estado guardado." : "El historial no pudo verificarse. Recuperación bloqueada."}</p>
+        <p>La recuperación solo revierte el último cambio y crea una nueva revisión. Los registros excepcionales permanecen protegidos.</p>
+        {history.entries.length === 0 && <p>Sin correcciones posteriores a la copia inicial.</p>}
+        {history.entries.map(entry => <div key={entry.id}>
+          <details><summary>Revisión {entry.revision} · {new Date(entry.recorded_at).toLocaleString()} · {entry.reason}</summary>
+            <p><strong>Antes:</strong> {historyStateLabel(entry.before_state)}</p>
+            <p><strong>Después:</strong> {historyStateLabel(entry.after_state)}</p>
+          </details>
+          <button type="button" className="btnSoft" disabled={!history.verified || !entry.before_state || isEditing || savingAll || !notesReady || !attemptsLoadComplete || confirmedNotes.find(n => n.id === history.noteId)?.revision !== entry.revision || !!confirmedNotes.find(n => n.id === history.noteId)?.issues.length} onClick={() => { void recover(entry); }}>Recuperar estado anterior</button>
+        </div>)}
+        <button type="button" className="btnSoft" onClick={() => setHistory(null)}>Cerrar historial</button>
+      </Card>}
 
       {semestres.map((sem) => {
         const list = rows.filter((r) => Number(r.semestre) === sem);
@@ -875,7 +601,7 @@ export default function NotasFinalesPage() {
         return (
           <div key={sem} className="nfSemBlock">
             <div className="nfSemHeaderRow">
-              <div className="nfSemHeader">{sem}° SEMESTRE</div>
+              <div className="nfSemHeader">{sem === 0 ? "Historial fuera de la malla / pendiente de identificación" : `${sem}° SEMESTRE`}</div>
             </div>
 
             <Card>
@@ -889,20 +615,22 @@ export default function NotasFinalesPage() {
 
                   const estado = estadoFromNotas(r.attempts);
 
-                  const isOptativa = normText(r.materia).startsWith("optativa");
+                  const isOptativa = normText(r.materia).startsWith("optativa") || r.optativaNombre !== null;
 
                   return (
                     <Fragment key={r.id}>
                       <div className="nfTd">
-                        {r.base ? (
+                        {r.base || r.persisted ? (
                           <div className="nfMateriaWrap">
-                            <span className="nfMateriaBase">{r.materia}</span>
+                            <span className="nfMateriaBase">{r.materia || "Registro histórico sin materia identificada"}</span>
+                            {r.persisted && <button type="button" className="btnSoft" disabled={savingAll} onClick={() => { void showHistory(r.id); }}>Ver historial</button>}
+                            {r.issues.length > 0 && <span className="nfLoadWarning">Revisión pendiente · registro conservado por separado</span>}
 
                             {isOptativa && (
                               <input
                                 className="nfInput nfOpt"
                                 value={r.optativaNombre || ""}
-                                disabled={!isEditing}
+                                disabled={!isEditing || savingAll || r.issues.length > 0}
                                 onChange={(e) => updateRow(r.id, { optativaNombre: e.target.value })}
                                 placeholder="Nombre de tu optativa"
                               />
@@ -913,17 +641,17 @@ export default function NotasFinalesPage() {
                             <input
                               className="nfInput"
                               value={r.materia}
-                              disabled={!isEditing}
+                              disabled={!isEditing || savingAll || r.issues.length > 0}
                               onChange={(e) => updateRow(r.id, { materia: e.target.value })}
-                              placeholder="Materia (opcional)"
+                              placeholder="Nombre de materia obligatorio"
                             />
 
                             {isEditing && (
                               <button
                                 type="button"
                                 className="nfDel"
-                                onClick={() => setRows((prev) => prev.filter((x) => x.id !== r.id))}
-                                title="Eliminar fila"
+                                onClick={() => { if (!r.attempts.length || window.confirm("¿Descartar esta fila todavía no guardada?")) setRows(prev => prev.filter(x => x.id !== r.id)); }}
+                                disabled={savingAll} title="Descartar borrador"
                                 aria-label="Eliminar fila"
                               >
                                 ✕
@@ -934,14 +662,15 @@ export default function NotasFinalesPage() {
                       </div>
 
                       <div className="nfTd nfNotasCell">
-                        {isEditing ? (
+                        {isEditing && !r.issues.length ? (
                           <div className="nfAttemptsEditor">
-                            {visibleAttemptNumbers(r.attempts, true).map((attemptNumber) => (
+                            {visibleAttemptNumbers(r.attempts).map((attemptNumber) => (
                               <label className="nfAttemptEditor" key={attemptNumber}>
                                 <span>{attemptNumber}</span>
                                 <input
                                   className="nfInput nfNota"
                                   value={attemptValue(r.attempts, attemptNumber)}
+                                  disabled={savingAll || !r.materia.trim()}
                                   inputMode="numeric"
                                   pattern="[0-9]*"
                                   aria-label={`Oportunidad ${attemptNumber}`}
@@ -949,7 +678,7 @@ export default function NotasFinalesPage() {
                                     updateRowAttempt(
                                       r.id,
                                       attemptNumber,
-                                      clampNotaInput(event.target.value)
+                                      event.target.value
                                     )
                                   }
                                   onKeyDown={(event) => {
@@ -972,7 +701,7 @@ export default function NotasFinalesPage() {
                                 key={attempt.attemptNumber}
                                 title={`Oportunidad ${attempt.attemptNumber}`}
                               >
-                                {attempt.nota}
+                                {attempt.attemptNumber}ª: {attempt.nota}
                               </span>
                             ))}
                           </div>
@@ -985,10 +714,10 @@ export default function NotasFinalesPage() {
                         <div
                           className={
                             "nfEstado " +
-                            (estado === "APROBADO" ? "ok" : estado === "AUN NO" ? "bad" : "pend")
+                            (estado === "APROBADO" ? "ok" : estado === "SIN APROBACIÓN REGISTRADA" ? "bad" : "pend")
                           }
                         >
-                          {estado}
+                            {r.issues.length ? "REVISIÓN PENDIENTE" : estado}
                         </div>
                       </div>
                     </Fragment>
@@ -998,7 +727,7 @@ export default function NotasFinalesPage() {
 
               {isEditing && (
                 <div className="nfAddRow">
-                  <button type="button" className="btnSoft" onClick={() => addRow(sem)}>
+                  <button type="button" className="btnSoft" disabled={savingAll} onClick={() => addRow(sem)}>
                     ➕ Agregar fila
                   </button>
                 </div>

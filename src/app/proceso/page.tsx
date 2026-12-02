@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useRef } from "react";
 import { useRouter } from "next/navigation";
 import Card from "../../components/Card";
 import SimuladorNotas from "../../components/SimuladorNotas";
@@ -9,6 +9,9 @@ import { useMaintenanceMode } from "@/components/MaintenanceProvider";
 import { getSupabase } from "@/lib/supabaseClient";
 import BigModal from "../proceso/components/BigModal";
 import InfoTip from "../proceso/components/InfoTip";
+
+import { readAcademic, writeAcademic, pendingRequest, type AcademicRequest } from "@/lib/academicPersistence";
+import { reconcileProcesses, processDataForSave, type SafeProcessItem } from "@/lib/processCompatibility";
 
 // ============= TYPES & INTERFACES =============
 
@@ -29,13 +32,7 @@ interface Row {
   children?: ChildRow[];
 }
 
-interface CourseItem {
-  id: string;
-  nombre: string;
-  semestre: number;
-  withLab: boolean;
-  rows: Row[];
-}
+type CourseItem = SafeProcessItem;
 
 interface Course {
   mat?: string;
@@ -129,110 +126,10 @@ function rowTotalOf(r: Row | ChildRow): number {
   return (peso * pct) / 100;
 }
 
-async function loadCourses(userId: string): Promise<Course[]> {
-  try {
-    const supabase = getSupabase();
-    const { data: coursesData, error } = await supabase
-      .from("student_courses")
-      .select("semestre, materia")
-      .eq("user_id", userId)
-      .order("semestre", { ascending: true });
-
-    if (error) {
-      console.error("Error loading student_courses:", error);
-      return [];
-    }
-
-    return (coursesData || []).map((c) => ({
-      mat: c.materia,
-      sem: normalizeSemestre(c.semestre),
-    }));
-  } catch {
-    return [];
-  }
-}
-
-async function loadProceso(userId: string): Promise<ProcesoData> {
-  try {
-    const supabase = getSupabase();
-    const { data: processesData } = await supabase
-      .from("student_processes")
-      .select("materia, process_data")
-      .eq("user_id", userId);
-
-    const items: CourseItem[] = (processesData || []).map((p) => p.process_data).filter(Boolean);
-    return { items };
-  } catch {
-    return { items: DEFAULT_ITEMS };
-  }
-}
-
-async function saveProceso(userId: string, data: ProcesoData): Promise<void> {
-  const supabase = getSupabase();
-  const { error: deleteError } = await supabase
-    .from("student_processes")
-    .delete()
-    .eq("user_id", userId);
-
-  if (deleteError) throw deleteError;
-
-  if (data.items.length) {
-    const inserts = data.items.map((item) => ({
-      user_id: userId,
-      materia: normText(item.nombre),
-      process_data: item,
-      updated_at: new Date().toISOString(),
-    }));
-    const { error: insertError } = await supabase
-      .from("student_processes")
-      .insert(inserts);
-
-    if (insertError) throw insertError;
-  }
-}
-
 function logProcesoDev(message: string, details?: unknown): void {
   if (process.env.NODE_ENV !== "development") return;
   if (typeof details === "undefined") console.debug(`[Proceso] ${message}`);
   else console.debug(`[Proceso] ${message}`, details);
-}
-
-function makeId(nombre: string, semestre: number): string {
-  return `${normText(nombre)}-${semestre}`;
-}
-
-function mergeCoursesIntoItems(courses: Course[], existingItems: CourseItem[]): CourseItem[] {
-  const cleaned = (courses || [])
-    .map((c) => ({
-      nombre: String(c?.mat || "").trim(),
-      semestre: normalizeSemestre(c?.sem),
-    }))
-    .filter((c) => c.nombre);
-
-  if (!cleaned.length) return existingItems || [];
-
-  const byId = new Map(existingItems.map((it) => [it.id, it]));
-
-  const next = cleaned.map((c) => {
-    const id = makeId(c.nombre, c.semestre);
-    const prev = byId.get(id);
-    return (
-      prev || {
-        id,
-        nombre: c.nombre,
-        semestre: c.semestre,
-        withLab: false,
-        rows: defaultRows(false),
-      }
-    );
-  });
-
-  next.sort(
-    (a, b) =>
-      (Number(a.semestre) || 999) - (Number(b.semestre) || 999) ||
-      String(a.nombre).localeCompare(String(b.nombre))
-  );
-  return next;
 }
 
 function defaultRows(withLab: boolean): Row[] {
@@ -268,36 +165,6 @@ function defaultRows(withLab: boolean): Row[] {
   return base;
 }
 
-function migrateItemIfNeeded(it: any): CourseItem {
-  if (it && Array.isArray(it.rows)) {
-    return it as CourseItem;
-  }
-
-  const withLab = !!it?.withLab;
-  const def = defaultRows(withLab);
-
-  const scores = it?.scores || {};
-  const mins = it?.mins || {};
-
-  const nextRows = def.map((r) => {
-    const peso = clampNum(r.peso, 0, 999);
-    const totalOld = clampNum(scores?.[r.rid], 0, peso);
-    const pct = peso ? Math.round((totalOld / peso) * 100) : 0;
-
-    return {
-      ...r,
-      min: clampNum(mins?.[r.rid], 0, 999),
-      pct,
-    };
-  });
-
-  return {
-    ...it,
-    withLab,
-    rows: nextRows,
-  };
-}
-
 // ============= MAIN COMPONENT =============
 
 export default function ProcesoPage() {
@@ -317,6 +184,10 @@ export default function ProcesoPage() {
   const [dirtyItems, setDirtyItems] = useState<Record<string, boolean>>({});
   const [savingItemId, setSavingItemId] = useState<string | null>(null);
   const [processSaveError, setProcessSaveError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [writeReady, setWriteReady] = useState(false);
+  const saveLock = useRef(false);
+  const pendingSave = useRef<{ request: AcademicRequest; item: CourseItem; rows: Row[] } | null>(null);
   const [finalModalId, setFinalModalId] = useState<string | null>(null);
   const [courseSituation, setCourseSituation] = useState<"aprobada" | "conserva_firma" | "reprobada_sin_firma">("aprobada");
   const [finalMethod, setFinalMethod] = useState<"exoneracion" | "examen_final">("exoneracion");
@@ -328,29 +199,25 @@ export default function ProcesoPage() {
   const [signatureYear, setSignatureYear] = useState(String(new Date().getFullYear()));
 
   useEffect(() => {
+    let cancelled = false;
     const load = async () => {
-      logProcesoDev("Hidratación iniciada");
-      const supabase = getSupabase();
-      const { data } = await supabase.auth.getSession();
-
-      if (!data.session) {
-        router.push("/auth");
-        return;
-      }
-
-      const uid = data.session.user.id;
-      setUserId(uid);
-
-      const d = await loadProceso(uid);
-      const courses = await loadCourses(uid);
-      const merged = mergeCoursesIntoItems(courses, d.items).map(migrateItemIfNeeded);
-      setItems(merged);
-      setDirtyItems({});
-      setIsLoading(false);
-      logProcesoDev("Hidratación completada", { materias: merged.length });
+      try {
+        const supabase = getSupabase();
+        const { data, error } = await supabase.auth.getSession();
+        if (error || !data.session) throw new Error("Sesion no verificable. Inicia sesion nuevamente.");
+        const uid = data.session.user.id;
+        const snapshot = await readAcademic(supabase, uid);
+        if (cancelled) return;
+        setUserId(uid);
+        setItems(reconcileProcesses(snapshot.courses, snapshot.processes, () => defaultRows(false)));
+        setWriteReady(snapshot.writable);
+        setDirtyItems({});
+      } catch (error) {
+        if (!cancelled) setLoadError(error instanceof Error ? error.message : "Carga fallida. Guardado bloqueado.");
+      } finally { if (!cancelled) setIsLoading(false); }
     };
-
-    load();
+    void load();
+    return () => { cancelled = true; };
   }, [router]);
 
   const markItemDirty = (id: string) => {
@@ -363,9 +230,14 @@ export default function ProcesoPage() {
   };
 
   const syncFromInicio = async () => {
-    if (!userId) return;
-    const courses = await loadCourses(userId);
-    setItems((prev) => mergeCoursesIntoItems(courses, prev).map(migrateItemIfNeeded));
+    if (!userId || Object.values(editingItems).some(Boolean) || saveLock.current) return;
+    setWriteReady(false);
+    try {
+      const snapshot = await readAcademic(getSupabase(), userId);
+      setItems(reconcileProcesses(snapshot.courses, snapshot.processes, () => defaultRows(false)));
+      setWriteReady(snapshot.writable);
+      setLoadError("");
+    } catch (error) { setLoadError(error instanceof Error ? error.message : "Carga fallida."); }
   };
 
   const addRow = (id: string) => {
@@ -480,6 +352,7 @@ export default function ProcesoPage() {
     }));
   };
   const startEditing = (it: CourseItem) => {
+    if (!writeReady || loadError || maintenance.isRestricted || it.warning || pendingSave.current) return;
     setDraftRowsById((prev) => ({
       ...prev,
       [it.id]: cloneRowsDeep(it.rows),
@@ -493,6 +366,7 @@ export default function ProcesoPage() {
   };
 
   const cancelEditing = (id: string) => {
+    if (pendingSave.current) { setProcessSaveError("Hay un guardado sin confirmar. Reintenta o recarga para verificar el servidor."); return; }
     setEditingItems((prev) => ({
       ...prev,
       [id]: false,
@@ -507,49 +381,33 @@ export default function ProcesoPage() {
   };
 
   const saveEditing = async (id: string) => {
+    const current = items.find(it => it.id === id);
     const draft = draftRowsById[id];
-    if (!draft) return;
-
-    if (!dirtyItems[id]) {
-      cancelEditing(id);
-      return;
-    }
-
-    if (!userId || savingItemId) return;
-
-    const nextItems = items.map((it) =>
-      it.id === id ? { ...it, rows: cloneRowsDeep(draft) } : it
-    );
-
+    if (!userId || !current || !draft || saveLock.current || !writeReady || loadError || maintenance.isRestricted || current.warning) return;
+    if (!dirtyItems[id] && !pendingSave.current) { cancelEditing(id); return; }
+    if (pendingSave.current && pendingSave.current.item.id !== id) return;
+    saveLock.current = true;
     setSavingItemId(id);
-    setProcessSaveError("");
-    logProcesoDev("Guardado ejecutado", { itemId: id, materias: nextItems.length });
-
     try {
-      await saveProceso(userId, { items: nextItems });
-      setItems(nextItems);
-      setDirtyItems((prev) => ({ ...prev, [id]: false }));
-
-      setEditingItems((prev) => ({
-        ...prev,
-        [id]: false,
-      }));
-
-      setDraftRowsById((prev) => {
-        const copy = { ...prev };
-        delete copy[id];
-        return copy;
-      });
+      if (!pendingSave.current) {
+        const data = processDataForSave(current, cloneRowsDeep(draft));
+        pendingSave.current = { item: current, rows: cloneRowsDeep(draft), request: pendingRequest(null, [{
+          kind: "process", id: current.stored?.id || crypto.randomUUID(), expected: current.stored || null, data,
+        }]) };
+      }
+      const pending = pendingSave.current;
+      const result = await writeAcademic(getSupabase(), pending.request);
+      const stored = result.rows[0];
+      const saved = { ...pending.item, stored, originalId: stored.process_data.id, rows: pending.rows };
+      setItems(previous => previous.map(it => it.id === id ? saved : it));
+      pendingSave.current = null;
+      setDirtyItems(previous => ({ ...previous, [id]: false }));
+      setEditingItems(previous => ({ ...previous, [id]: false }));
+      setDraftRowsById(previous => { const next = { ...previous }; delete next[id]; return next; });
+      setProcessSaveError("");
     } catch (error) {
-      console.error("Error saving proceso:", error);
-      setProcessSaveError(
-        error instanceof Error
-          ? `No se pudo guardar el proceso: ${error.message}`
-          : "No se pudo guardar el proceso. Intenta nuevamente."
-      );
-    } finally {
-      setSavingItemId(null);
-    }
+      setProcessSaveError((error instanceof Error ? error.message : "Guardado no confirmado.") + " El borrador se conserva. Reintentar envia exactamente la misma solicitud; ante conflicto, recarga antes de editar.");
+    } finally { saveLock.current = false; setSavingItemId(null); }
   };
 
   const updateDraftRow = (itemId: string, rid: string, patch: Partial<Row>) => {
@@ -639,6 +497,8 @@ export default function ProcesoPage() {
     );
   }
 
+  if (loadError) return <Card title="Carga no verificada"><p role="alert">{loadError}</p><p>No se habilita el guardado. Recarga para volver a verificar.</p></Card>;
+
   if (items.length === 0) {
     return (
       <div style={{ padding: 24 }}>
@@ -658,6 +518,8 @@ export default function ProcesoPage() {
 
   return (
     <div className="grid" style={{ gap: 14 }}>
+      {!writeReady && <p role="status">Lectura disponible. Guardado cerrado hasta autorizar e instalar el protocolo seguro.</p>}
+      {items.filter(it => it.warning).map(it => <p role="alert" key={it.id}>{it.nombre}: {it.warning}</p>)}
       {processSaveError && (
         <div
           role="alert"
@@ -959,6 +821,7 @@ export default function ProcesoPage() {
                             <button
                               className="btn"
                               type="button"
+                              disabled={!writeReady || !!it.warning || maintenance.isRestricted || !!pendingSave.current}
                               onClick={() => startEditing(it)}
                               style={{
                                 borderRadius: 999,

@@ -1,5 +1,14 @@
 begin;
 
+-- RETIRED: this name-based migration cannot preserve the confirmed historical
+-- exceptions. Kept for forensic comparison; deliberately fail before any DDL.
+-- Use docs/notas-finales-installation.md and the individually reviewed phases.
+do $retired$
+begin
+  raise exception 'Migración retirada. NO ejecutar. Ver docs/notas-finales-installation.md';
+end
+$retired$;
+
 create table if not exists public.student_note_attempts (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null,

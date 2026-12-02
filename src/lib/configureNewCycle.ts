@@ -115,37 +115,7 @@ function isResult(value: unknown): value is ConfigureNewCycleResult {
   return result.ok === true && Boolean(result.deleted) && Boolean(result.inserted);
 }
 
-export async function configureNewCycle(input: ConfigureNewCycleInput): Promise<ConfigureNewCycleResult> {
-  const normalized = validateInput(input);
-  const supabase = getSupabase();
-  const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
-
-  if (sessionError || !sessionData.session) {
-    throw new Error("Tu sesión venció. Inicia sesión nuevamente.");
-  }
-
-  const { data, error } = await supabase.rpc("configure_new_cycle", {
-    p_courses: normalized.p_courses,
-    p_classes: normalized.p_classes,
-    p_carrera: normalized.career,
-    p_malla: normalized.curriculum,
-    p_update_carrera: Boolean(input.updateCareer),
-    p_update_malla: Boolean(input.updateCurriculum),
-  });
-
-  if (error) {
-    if (process.env.NODE_ENV === "development") {
-      console.error("configure_new_cycle RPC error", error);
-    }
-    throw new Error(publicRpcError(error));
-  }
-
-  if (!isResult(data)) {
-    if (process.env.NODE_ENV === "development") {
-      console.error("configure_new_cycle returned an invalid response", data);
-    }
-    throw new Error("La configuración terminó con una respuesta inválida.");
-  }
-
-  return data;
+export async function configureNewCycle(_input: ConfigureNewCycleInput): Promise<ConfigureNewCycleResult> {
+  // Never call the destructive legacy RPC, even from a stale wizard draft.
+  throw new Error("Configuracion de ciclo suspendida para proteger tus evaluaciones. El archivo por ciclo requiere revision y autorizacion; no se modifico ningun dato.");
 }

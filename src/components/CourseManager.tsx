@@ -12,6 +12,8 @@ import {
   normalizeSubjectName,
 } from "@/lib/academicDataNormalization";
 
+import { readAcademic, writeAcademic, courseChanges, pendingRequest, type AcademicRequest, type StoredRow } from "@/lib/academicPersistence";
+
 export type CourseRow = {
   id?: string;
   semestre: string;
@@ -161,6 +163,10 @@ function normalizeSearch(value: string) {
     .trim();
 }
 
+function toCourseRow(row: StoredRow): CourseRow {
+  return { id: row.id, materia: String(row.materia || ""), semestre: String(row.semestre || ""), firma: String(row.firma || ""), tipos: Array.isArray(row.tipos) ? row.tipos as string[] : [] };
+}
+
 function cleanCourses(rows: CourseRow[]): CourseRow[] {
   return rows
     .map((course) => ({
@@ -225,7 +231,14 @@ export default function CourseManager({
 }: CourseManagerProps) {
   const isDraft = mode === "draft";
   const maintenance = useMaintenanceMode();
-  const editsBlocked = maintenance.isRestricted;
+  const [writeReady, setWriteReady] = useState(false);
+  const [loadFailure, setLoadFailure] = useState("");
+  const [savingCourses, setSavingCourses] = useState(false);
+  const saveLock = useRef(false);
+  const baseline = useRef<StoredRow[]>([]);
+  const pending = useRef<AcademicRequest | null>(null);
+  const schedulePending = useRef<AcademicRequest | null>(null);
+  const editsBlocked = maintenance.isRestricted || (!isDraft && (!writeReady || !!loadFailure));
   const [courses, setCourses] = useState<CourseRow[]>(initialCourses);
   const [draft, setDraft] = useState<CourseRow[]>(initialCourses);
   const [newCourseSemester, setNewCourseSemester] = useState("");
@@ -245,10 +258,29 @@ export default function CourseManager({
   const namesLoaded = useRef(false);
 
   useEffect(() => {
+    if (!isDraft) return;
     setCourses(initialCourses);
     setDraft(initialCourses);
-    setEditing(isDraft);
+    setEditing(true);
   }, [initialCourses, isDraft]);
+
+  useEffect(() => {
+    if (isDraft || !userId) return;
+    let cancelled = false;
+    setWriteReady(false);
+    setLoadFailure("");
+    baseline.current = [];
+    pending.current = null;
+    schedulePending.current = null;
+    setCourses([]); setDraft([]); setEditing(false);
+    void readAcademic(getSupabase(), userId).then(snapshot => {
+      if (cancelled) return;
+      baseline.current = snapshot.courses;
+      const rows = snapshot.courses.map(toCourseRow);
+      setCourses(rows); setDraft(rows); setWriteReady(snapshot.writable);
+    }).catch(error => { if (!cancelled) setLoadFailure(error instanceof Error ? error.message : "Carga fallida. Guardado bloqueado."); });
+    return () => { cancelled = true; };
+  }, [isDraft, userId]);
 
   const activeQuery = activeAutocomplete === null
     ? ""
@@ -277,6 +309,7 @@ export default function CourseManager({
   };
 
   const updateDraft = (updater: (current: CourseRow[]) => CourseRow[]) => {
+    if (pending.current || saveLock.current) return;
     const next = updater(draft);
     setDraft(next);
     notifyDraft(next);
@@ -474,33 +507,27 @@ export default function CourseManager({
       return;
     }
 
-    const clean = cleanCourses(draft);
-    if (!userId) return;
-    const previousNames = new Set(courses.map((course) => course.materia.trim()));
-    const nextNames = new Set(clean.map((course) => course.materia.trim()));
-    const removedNames = Array.from(previousNames).filter((name) => !nextNames.has(name));
-    const supabase = getSupabase();
-
-    if (removedNames.length) {
-      await supabase.from("student_classes").delete().eq("user_id", userId).in("materia", removedNames);
-    }
-    await supabase.from("student_courses").delete().eq("user_id", userId);
-    if (clean.length) {
-      await supabase.from("student_courses").insert(clean.map((course) => ({
-        semestre: course.semestre || null,
-        materia: course.materia,
-        firma: course.firma || null,
-        tipos: course.tipos || [],
-        user_id: userId,
-      })));
-    }
-    setCourses(clean);
-    setDraft(clean);
-    setEditing(false);
-    onCoursesChange?.(clean);
-    setMessage(clean.length ? `Guardado (${clean.length} materias)` : "No hay materias para guardar");
-    if (clean.length) await openSections(clean);
-    window.setTimeout(() => setMessage(""), 2500);
+    if (!userId || saveLock.current || editsBlocked) return;
+    saveLock.current = true;
+    setSavingCourses(true);
+    try {
+      const changes = pending.current?.changes || courseChanges(baseline.current, draft);
+      if (!changes.length) { setEditing(false); return; }
+      pending.current = pendingRequest(pending.current, changes);
+      const result = await writeAcademic(getSupabase(), pending.current);
+      const changed = new Map<string, StoredRow>(result.rows.map((row: StoredRow) => [row.id, row]));
+      const merged = baseline.current.map(row => changed.get(row.id) || row);
+      for (const row of result.rows as StoredRow[]) if (!merged.some(old => old.id === row.id)) merged.push(row);
+      baseline.current = merged;
+      pending.current = null;
+      const clean = merged.map(toCourseRow);
+      setCourses(clean); setDraft(clean); setEditing(false);
+      onCoursesChange?.(clean);
+      setMessage("Cambios confirmados. Las materias anteriores y sus evaluaciones se conservaron.");
+      if (clean.length) await openSections(clean);
+    } catch (error) {
+      setMessage((error instanceof Error ? error.message : "Guardado no confirmado.") + " No se descarta el borrador. Reintentar conserva la solicitud original; ante conflicto, recarga.");
+    } finally { saveLock.current = false; setSavingCourses(false); }
   };
 
   const saveSelectedClasses = async () => {
@@ -547,78 +574,29 @@ export default function CourseManager({
       return;
     }
 
-    if (!userId) return;
+    if (!userId || saveLock.current || editsBlocked) return;
+    saveLock.current = true;
+    setSavingSuggestions(true);
     try {
-      setSavingSuggestions(true);
-      const supabase = getSupabase();
-      const { data: existingClasses, error: existingClassesError } = await supabase
-        .from("student_classes")
-        .select("id, materia, tipo, seccion, day_id, inicio, fin, prof")
-        .eq("user_id", userId);
-      if (existingClassesError) throw existingClassesError;
-      const existingRows = (existingClasses || []) as ExistingClass[];
-      const newClasses: Array<{
-        user_id: string;
-        day_id: number;
-        materia: string;
-        tipo: string;
-        seccion: string | null;
-        inicio: string;
-        fin: string;
-        prof: string | null;
-      }> = [];
-      const professorRepairs: Array<{ id: string; prof: string }> = [];
-
-      for (const option of selectedClasses) {
-        const candidate = {
-          user_id: userId,
-          day_id: option.day_id,
-          materia: option.materia,
-          tipo: option.tipo,
-          seccion: option.seccion || null,
-          inicio: option.inicio,
-          fin: option.fin,
-          prof: isMissingAcademicText(option.prof) ? null : String(option.prof).trim(),
-        };
-        const equivalent = existingRows.find((existing) =>
-          isEquivalentClass(existing, option)
-        );
-        if (!equivalent) {
-          newClasses.push(candidate);
-        } else if (
-          isMissingAcademicText(equivalent.prof) &&
-          !isMissingAcademicText(candidate.prof)
-        ) {
-          professorRepairs.push({ id: equivalent.id, prof: candidate.prof as string });
-        }
-      }
-
-      if (newClasses.length) {
-        const { error } = await supabase.from("student_classes").insert(newClasses);
-        if (error) throw error;
-      }
-      for (const repair of professorRepairs) {
-        const { error } = await supabase
-          .from("student_classes")
-          .update({ prof: repair.prof })
-          .eq("id", repair.id)
-          .eq("user_id", userId);
-        if (error) throw error;
-      }
+      schedulePending.current = pendingRequest(schedulePending.current, selectedClasses.map(option => ({
+        kind: "class", id: crypto.randomUUID(), expected: null,
+        data: { materia: option.materia, tipo: option.tipo, seccion: option.seccion || null,
+          day_id: option.day_id, inicio: option.inicio, fin: option.fin, prof: option.prof || null },
+      })));
+      if (schedulePending.current.changes.length) await writeAcademic(getSupabase(), schedulePending.current);
+      schedulePending.current = null;
       await onScheduleSaved?.();
       closeModal();
     } catch (error) {
-      console.error("Error saving selected classes:", error);
-    } finally {
-      setSavingSuggestions(false);
-    }
+      setMessage((error instanceof Error ? error.message : "Horario no confirmado.") + " Reintenta la misma solicitud antes de cambiar la seleccion.");
+    } finally { saveLock.current = false; setSavingSuggestions(false); }
   };
 
   const controls = editing ? (
     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
       <button type="button" className="btn" disabled={editsBlocked} title={editsBlocked ? maintenance.disabledMessage : undefined} onClick={() => updateDraft((current) => [...current, { semestre: "", materia: "", firma: "", tipos: [] }])}>Agregar materia</button>
-      <button type="button" className="btn btnPrimary" disabled={editsBlocked} title={editsBlocked ? maintenance.disabledMessage : undefined} onClick={saveCourses}>Guardar</button>
-      {!isDraft && <button type="button" className="btn" onClick={() => { setDraft(courses); setEditing(false); }}>Cancelar</button>}
+      <button type="button" className="btn btnPrimary" disabled={editsBlocked} title={editsBlocked ? maintenance.disabledMessage : undefined} onClick={saveCourses}>{savingCourses ? "Guardando..." : pending.current ? "Reintentar guardado" : "Guardar"}</button>
+      {!isDraft && <button type="button" className="btn" onClick={() => { if (pending.current) { setMessage("Hay una solicitud sin confirmar. Reintenta o recarga para verificar."); return; } setDraft(courses); setEditing(false); }}>Cancelar</button>}
     </div>
   ) : (
     <button type="button" className="btn" disabled={editsBlocked} title={editsBlocked ? maintenance.disabledMessage : undefined} onClick={() => { setDraft(courses); setEditing(true); }}>Editar</button>
@@ -679,9 +657,9 @@ export default function CourseManager({
                 ) : <span>{course.materia}</span>}</td>
                 <td className={isDraft ? "draftCourseFirmaCell" : undefined}><div className={isDraft ? "draftCourseRowActions" : undefined} style={{ display: "flex", gap: 8 }}>{editing ? <>
                   <select className="fakeInput draftCourseCompactSelect" value={course.firma} disabled={editsBlocked} title={editsBlocked ? maintenance.disabledMessage : course.firma} onChange={(event) => updateDraft((current) => current.map((item, i) => i === index ? { ...item, firma: event.target.value } : item))}><option value="">—</option><option value="SI">{isDraft ? "Sí" : "SI"}</option><option value="NO">{isDraft ? "No" : "NO"}</option></select>
-                  {isDraft && <button type="button" className="btn draftCourseRemoveButton" disabled={editsBlocked} title={editsBlocked ? maintenance.disabledMessage : `Eliminar ${course.materia}`} onClick={() => updateDraft((current) => current.filter((_, i) => i !== index))}>Eliminar</button>}
+                  {isDraft && <button type="button" className="btn draftCourseRemoveButton" disabled={editsBlocked || !!course.id} title={course.id ? "Archivo seguro pendiente: no se elimina una materia existente" : undefined} onClick={() => updateDraft((current) => current.filter((_, i) => i !== index))}>Eliminar</button>}
                 </> : <span>{course.firma || "—"}</span>}</div></td>
-                {!isDraft && editing && <td><button type="button" className="btn" disabled={editsBlocked} title={editsBlocked ? maintenance.disabledMessage : `Eliminar ${course.materia}`} onClick={() => updateDraft((current) => current.filter((_, i) => i !== index))}>Eliminar</button></td>}
+                {!isDraft && editing && <td><button type="button" className="btn" disabled={editsBlocked || !!course.id} title={course.id ? "Archivo seguro pendiente: no se elimina una materia existente" : undefined} onClick={() => updateDraft((current) => current.filter((_, i) => i !== index))}>Eliminar</button></td>}
               </tr>
             ))}
             {isDraft && !displayedCourses.length && (
@@ -734,6 +712,8 @@ export default function CourseManager({
         </table>
       </div>
       {!isDraft && !(editing ? draft.length : courses.length) && <div className="muted">Aún no agregaste materias.</div>}
+      {loadFailure && <p role="alert">{loadFailure}</p>}
+      {!isDraft && !writeReady && !loadFailure && <p>Guardado cerrado hasta verificar la carga e instalar el protocolo seguro.</p>}
       {message && <div className="muted" role="status">{message}</div>}
       {embedded && isDraft && (
         <div className="draftCourseActions">

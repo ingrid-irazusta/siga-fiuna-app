@@ -16,6 +16,9 @@ import {
 } from "@/lib/firstUseDemo";
 import { isMissingAcademicText } from "@/lib/academicDataNormalization";
 import { getSupabase } from "@/lib/supabaseClient";
+import { loadFinalNotes } from "@/lib/finalNotesRepository";
+import { computeFinalNoteKpis } from "@/lib/finalNotesModel";
+import { watchFinalNotes } from "@/lib/finalNotesUpdates";
 import { Session } from "@supabase/supabase-js";
 
 /* =========================================================
@@ -140,16 +143,13 @@ async function computeNotasKpis(
   carrera: string,
   plan: string = "2023",
   intensificacion: string = ""
-): Promise<{ promedioStr: string; aprobadas: number; total: number; progresoPct: number; faltan: number }> {
+): Promise<{ promedioStr: string; aprobadas: number; total: number; progresoPct: number; faltan: number; pendientesRevision: number; error: boolean; archiveWarning: boolean }> {
   try {
     const supabase = getSupabase();
-    const { data: notes } = await supabase
-      .from("student_notes")
-      .select("materia, nota1, nota2, nota3")
-      .eq("user_id", userId);
+    const snapshot = await loadFinalNotes(supabase, userId);
 
     // Obtener la lista completa de materias desde la BD de malla (API interna)
-    let materiasMallaSet = new Set<string>();
+    const materiasMallaSet = new Set<string>();
     try {
       const query =
         carrera === "Ingeniería Electrónica" && plan === "2023"
@@ -163,7 +163,7 @@ async function computeNotasKpis(
           const semestre = Number(m?.semestre) || 0;
           if (semestre <= 0) continue; // contar sólo materias con semestre válido
           const nombre = String(m?.materia || "");
-          const k = normText(nombre);
+          const k = nombre;
           if (k) materiasMallaSet.add(k);
         }
       }
@@ -177,48 +177,13 @@ async function computeNotasKpis(
         .from("student_courses")
         .select("materia")
         .eq("user_id", userId);
-      for (const c of courses || []) materiasMallaSet.add(normText(c.materia || ""));
+      for (const c of courses || []) materiasMallaSet.add(String(c.materia || ""));
     }
 
-    const todasLasNotas: number[] = [];
-    const aprobadaByMateria = new Map<string, boolean>();
-
-    for (const n of notes || []) {
-      const matKey = normText(n.materia || "");
-      if (!matKey) continue;
-
-      const vals = [n.nota1, n.nota2, n.nota3]
-        .map((x) => (x === null || x === undefined ? null : Number(x)))
-        .filter((x) => x !== null && Number.isFinite(x) && x >= 1 && x <= 5) as number[];
-
-      for (const v of vals) todasLasNotas.push(v);
-      if (vals.some((v) => v >= 2)) aprobadaByMateria.set(matKey, true);
-    }
-
-    const promedioNum = todasLasNotas.length
-      ? todasLasNotas.reduce((a, b) => a + b, 0) / todasLasNotas.length
-      : 0;
-
-    // Contar aprobadas sobre la malla completa (no solo las materias que el usuario agregó)
-    const aprobadas = Array.from(materiasMallaSet).reduce(
-      (acc, k) => acc + (aprobadaByMateria.get(k) ? 1 : 0),
-      0
-    );
-
-    const total = materiasMallaSet.size || 0;
-    const progresoPct = total ? (aprobadas / total) * 100 : 0;
-    const faltan = Math.max(0, total - aprobadas);
-
-    return {
-      promedioStr: promedioNum ? promedioNum.toFixed(2).replace(".", ",") : "0,00",
-      aprobadas,
-      total,
-      progresoPct,
-      faltan,
-    };
+    return { ...computeFinalNoteKpis(snapshot.notes, [...materiasMallaSet]), error: false, archiveWarning: snapshot.archiveWarning };
   } catch (e) {
     console.error("computeNotasKpis error:", e);
-    return { promedioStr: "0,00", aprobadas: 0, total: 0, progresoPct: 0, faltan: 0 };
+    return { promedioStr: "0,00", aprobadas: 0, total: 0, progresoPct: 0, faltan: 0, pendientesRevision: 0, error: true, archiveWarning: false };
   }
 }
 
@@ -404,6 +369,9 @@ export default function Page() {
     total: 0,
     progresoPct: 0,
     faltan: 0,
+    pendientesRevision: 0,
+    error: false,
+    archiveWarning: false,
   });
 
   /* =======================================================
@@ -433,7 +401,6 @@ export default function Page() {
   const classesForDayRef = useRef<ClassRow[]>([]);
   const aulasRequestIdRef = useRef(0);
   const lastForegroundRefreshRef = useRef(0);
-  const computeNotasKpisTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
   useEffect(() => {
     classesForDayRef.current = classesForDay;
@@ -516,14 +483,7 @@ export default function Page() {
         const nextExamData = await computeNextExam(uid);
         setNextExam(nextExamData);
 
-        /* --- cargar KPIs de notas --- */
-        const kpis = await computeNotasKpis(
-          uid,
-          profileData?.carrera || "",
-          profileData?.malla || DEFAULT_PROFILE.malla,
-          profileData?.intensificacion || ""
-        );
-        setNotasKpis(kpis);
+        // The dedicated notes effect owns all KPI refreshes.
 
       } catch (err) {
         console.error("Error loading data:", err);
@@ -629,15 +589,9 @@ export default function Page() {
 
       const activeDate = testDateISO || new Date().toISOString().slice(0, 10);
       const dayId = dayIdFromISO(activeDate);
-      const [events, classes, kpis] = await Promise.all([
+      const [events, classes] = await Promise.all([
         loadAcademicEvents(activeDate),
         loadScheduleForDay(userId, dayId),
-        computeNotasKpis(
-          userId,
-          refreshedProfile.carrera,
-          refreshedProfile.malla || DEFAULT_PROFILE.malla,
-          refreshedProfile.intensificacion || ""
-        ),
       ]);
 
       classes.sort((a, b) => a.horaInicio.localeCompare(b.horaInicio));
@@ -649,7 +603,6 @@ export default function Page() {
       setClassesForDay(classes);
       setAcademicEvents(events);
       setNextExam(nextExamData);
-      setNotasKpis(kpis);
       setAulasInfo({});
       setAulasError("");
     } finally {
@@ -703,84 +656,24 @@ export default function Page() {
      EFECTO: REFRESCAR NOTAS CUANDO CAMBIA EL PERFIL
   ======================================================== */
   useEffect(() => {
-    if (!userId || !profile.carrera) return;
-
+    if (!userId) return;
     let cancelled = false;
-
-    const refreshKpis = async () => {
-      const kpis = await computeNotasKpis(
-        userId,
-        profile.carrera,
-        profile.malla || DEFAULT_PROFILE.malla,
-        profile.intensificacion || ""
-      );
-      if (!cancelled) setNotasKpis(kpis);
+    let running = false;
+    let queued = false;
+    const refresh = async () => {
+      if (running) { queued = true; return; }
+      running = true;
+      do {
+        queued = false;
+        const kpis = await computeNotasKpis(userId, profile.carrera,
+          profile.malla || DEFAULT_PROFILE.malla, profile.intensificacion || "");
+        if (!cancelled) setNotasKpis(kpis);
+      } while (queued && !cancelled);
+      running = false;
     };
-
-    // Función debounceada para el listener de cambios en tiempo real
-    const debouncedRefreshKpis = () => {
-      if (computeNotasKpisTimeoutRef.current) {
-        clearTimeout(computeNotasKpisTimeoutRef.current);
-      }
-      computeNotasKpisTimeoutRef.current = setTimeout(() => {
-        if (!cancelled) {
-          refreshKpis();
-        }
-      }, 1000); // 1000ms debounce
-    };
-
-    refreshKpis(); // Carga inicial (sin debounce)
-
-    // Subscribe to real-time changes in student_notes
-    try {
-      const supabase = getSupabase();
-      const subscription = supabase
-        .channel(`student_notes_${userId}`)
-        .on(
-          "postgres_changes",
-          {
-            event: "*",
-            schema: "public",
-            table: "student_notes",
-            filter: `user_id=eq.${userId}`,
-          },
-          () => {
-            debouncedRefreshKpis(); // Con debounce para evitar múltiples llamadas
-          }
-        )
-        .subscribe();
-
-      // Also listen for event from notas-finales page for immediate feedback (sin debounce para respuesta inmediata)
-      const handleNotasUpdated = (event: Event) => {
-        const customEvent = event as CustomEvent;
-        if (customEvent.detail?.userId === userId && !cancelled) {
-          refreshKpis(); // Llamada directa (sin debounce) para feedback inmediato
-        }
-      };
-
-      window.addEventListener("notasUpdated", handleNotasUpdated);
-
-      return () => {
-        cancelled = true;
-        subscription.unsubscribe();
-        window.removeEventListener("notasUpdated", handleNotasUpdated);
-        // Limpiar timeout pendiente al desmontar
-        if (computeNotasKpisTimeoutRef.current) {
-          clearTimeout(computeNotasKpisTimeoutRef.current);
-          computeNotasKpisTimeoutRef.current = null;
-        }
-      };
-    } catch (error) {
-      console.error("Error setting up notes subscription:", error);
-      return () => {
-        cancelled = true;
-        // Limpiar timeout pendiente
-        if (computeNotasKpisTimeoutRef.current) {
-          clearTimeout(computeNotasKpisTimeoutRef.current);
-          computeNotasKpisTimeoutRef.current = null;
-        }
-      };
-    }
+    const stop = watchFinalNotes(userId, () => { void refresh(); });
+    void refresh();
+    return () => { cancelled = true; stop(); };
   }, [userId, profile.carrera, profile.malla, profile.intensificacion]);
 
   /* =======================================================
@@ -1480,21 +1373,25 @@ export default function Page() {
         <div className="blockAvance">
           <Card
             title={<span className="sectionLabel">🚀 AVANCE ACADÉMICO</span>}
-            right={<span className="pill mono">Promedio&nbsp;{notasKpis.promedioStr}</span>}
+            right={<span className="pill mono">Promedio&nbsp;{notasKpis.error ? "—" : notasKpis.promedioStr}</span>}
           >
             <div style={{ display: "grid", gap: 10 }}>
+              <div className="muted">Según notas guardadas. Las aprobaciones manuales de Malla son independientes.</div>
+              {notasKpis.archiveWarning && <div role="status">El archivo histórico requiere revisión. Se muestran las notas vigentes del modelo nuevo.</div>}
+              {notasKpis.error && <div role="status">No se pudieron verificar las notas. Recargá para consultar los indicadores.</div>}
+              {notasKpis.pendientesRevision > 0 && <div role="status">Hay {notasKpis.pendientesRevision} registro(s) histórico(s) pendientes de identificación o revisión. El promedio incluye sus notas; las aprobaciones requieren una materia identificada sin conflictos.</div>}
               <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between" }}>
-                <div style={{ fontWeight: 900, color: "var(--text)" }}>Aprobadas</div>
-                <div style={{ fontWeight: 950, fontSize: 18 }}>{notasKpis.aprobadas}/{notasKpis.total}</div>
+                <div style={{ fontWeight: 900, color: "var(--text)" }}>Aprobaciones con nota registrada</div>
+                <div style={{ fontWeight: 950, fontSize: 18 }}>{notasKpis.error ? "—" : `${notasKpis.aprobadas}/${notasKpis.total}`}</div>
               </div>
 
               <div className="progressBar" aria-label="Barra de progreso">
-                <div className="progressFill" style={{ width: `${Math.round(notasKpis.progresoPct || 0)}%` }} />
+                <div className="progressFill" style={{ width: `${notasKpis.error ? 0 : Math.round(notasKpis.progresoPct || 0)}%` }} />
               </div>
 
               <div className="metaLine" style={{ justifyContent: "space-between" }}>
-                <span>Progreso: <span className="mono">{Math.round(notasKpis.progresoPct || 0)}%</span></span>
-                <span>Faltan: <span className="mono">{notasKpis.faltan}</span></span>
+                <span>Avance según notas guardadas: <span className="mono">{notasKpis.error ? "—" : `${Math.round(notasKpis.progresoPct || 0)}%`}</span></span>
+                <span>Sin aprobación registrada en notas: <span className="mono">{notasKpis.error ? "—" : notasKpis.faltan}</span></span>
               </div>
             </div>
           </Card>
