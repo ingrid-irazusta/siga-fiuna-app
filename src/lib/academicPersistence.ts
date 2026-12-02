@@ -7,7 +7,7 @@ export type AcademicRequest = { request_id: string; changes: AcademicChange[] };
 
 export async function readAcademic(client: SupabaseClient, userId: string): Promise<AcademicSnapshot> {
   const { data, error } = await client.rpc("read_academic_records_v1");
-  if (error || !data || data.user_id !== userId || !Array.isArray(data.courses) || !Array.isArray(data.processes)) {
+  if (error || !data || data.user_id !== userId || typeof data.writable !== "boolean" || !Array.isArray(data.courses) || !Array.isArray(data.processes)) {
     throw new Error("No se pudo verificar la carga académica. Guardado bloqueado; no se sustituyeron tus datos.");
   }
   for (const rows of [data.courses, data.processes]) {
@@ -23,7 +23,10 @@ export async function readAcademic(client: SupabaseClient, userId: string): Prom
 export async function writeAcademic(client: SupabaseClient, request: AcademicRequest) {
   const { data, error } = await client.rpc("save_academic_changes_v1", { p_request: request });
   if (error) throw new Error(error.message || "No se confirmó el guardado.");
-  if (data?.ok !== true || data.request_id !== request.request_id) throw new Error("Respuesta de guardado no verificable.");
+  if (data?.ok !== true || data.request_id !== request.request_id || !Array.isArray(data.rows) || data.rows.length !== request.changes.length ||
+    data.rows.some((row: StoredRow, index: number) => !row || typeof row.id !== "string" || typeof row.user_id !== "string" ||
+      (request.changes[index].kind !== "class" && row.id !== request.changes[index].id) ||
+      (request.changes[index].expected && row.user_id !== request.changes[index].expected?.user_id))) throw new Error("Respuesta de guardado no verificable.");
   return data;
 }
 
@@ -42,10 +45,16 @@ export function courseChanges(before: StoredRow[], draft: Array<{ id?: string; s
   const changes: AcademicChange[] = [];
   for (const row of draft) {
     const old = before.find(item => item.id === row.id);
-    const data = { materia: row.materia.trim(), semestre: row.semestre.trim() || null, firma: row.firma || null, tipos: row.tipos || [] };
-    if (!data.materia) throw new Error("La materia no puede quedar vacía.");
-    const original = old && { materia: old.materia, semestre: old.semestre || null, firma: old.firma || null, tipos: old.tipos || [] };
-    if (JSON.stringify(original) === JSON.stringify(data)) continue;
+    const view = { materia: row.materia, semestre: row.semestre, firma: row.firma, tipos: row.tipos || [] };
+    const originalView = old && { materia: String(old.materia ?? ""), semestre: String(old.semestre ?? ""), firma: String(old.firma ?? ""), tipos: old.tipos || [] };
+    if (JSON.stringify(originalView) === JSON.stringify(view)) continue;
+    const data = {
+      materia: old && row.materia === originalView?.materia ? old.materia : row.materia.trim(),
+      semestre: old && row.semestre === originalView?.semestre ? old.semestre : row.semestre.trim() || null,
+      firma: old && row.firma === originalView?.firma ? old.firma : row.firma || null,
+      tipos: row.tipos || [],
+    };
+    if (!academicName(data.materia)) throw new Error("La materia no puede quedar vacía.");
     const key = academicName(data.materia);
     if (draft.filter(item => academicName(item.materia) === key).length > 1) throw new Error("Materia ambigua o duplicada: se conserva sin modificar. Requiere revisión.");
     changes.push({ kind: "course", id: old?.id || crypto.randomUUID(), expected: old || null, data });

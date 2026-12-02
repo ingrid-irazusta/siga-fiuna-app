@@ -44,6 +44,11 @@ test('course patch includes only modified rows, rejects implicit removal and new
  assert.equal(changes.length,1); assert.equal(changes[0].id,course.id); assert.deepEqual(changes[0].expected,course);
  assert.throws(()=>repo.courseChanges([course],[]),/eliminan/);
  assert.throws(()=>repo.courseChanges([course],[draft,{...draft,id:undefined,materia:' FISICA '}]),/duplicada/);
+ const spaced={...course,materia:' Física ',semestre:' 2 '};
+ const spacedDraft={...draft,materia:' Física ',semestre:' 2 '};
+ assert.deepEqual(repo.courseChanges([spaced],[spacedDraft]),[]);
+ assert.equal(repo.courseChanges([spaced],[{...spacedDraft,firma:'SI'}])[0].data.materia,' Física ');
+ assert.deepEqual(repo.courseChanges([{...course,materia:''}],[{...draft,materia:''}]),[]);
 });
 test('connection failure, missing RPC and foreign snapshots never become empty successful loads',async()=>{
  for(const response of [{error:{message:'offline'},data:null},{error:null,data:null},{error:null,data:{user_id:other,courses:[],processes:[]}}]) {
@@ -116,6 +121,20 @@ test('SQL transactions, overlapping requests and legacy protection (synthetic Po
      const after=(await read()).processes[0]; assert.equal(after.process_data.id,'fisica|2'); assert.deepEqual(after.extra,before.extra);
      await admin(); assert.equal((await db.query('select count(*)::int as n from siga_academic_private.history where request_id=$1',[req.request_id])).rows[0].n,1); await auth();
    });
+   await t.test('connection loss before sending leaves data unchanged and retry commits once',async()=>{
+     const before=await read();
+     const req=request([{kind:'course',id:id(45),expected:null,data:cdata('Conexion')}]);
+     await assert.rejects(repo.writeAcademic({rpc:async()=>{throw new Error('offline before send');}},req),/offline/);
+     assert.deepEqual(await read(),before);
+     await save(req); await save(req);
+     assert.equal((await read()).courses.filter(c=>c.id===id(45)).length,1);
+   });
+   await t.test('unchanged process does not create an update or an audit event',async()=>{
+     const before=(await read()).processes[0];
+     const req=request([{kind:'process',id:before.id,expected:before,data:before.process_data}]);
+     await save(req); assert.deepEqual((await read()).processes[0],before);
+     await admin(); assert.equal((await db.query('select count(*)::int as n from siga_academic_private.history where request_id=$1',[req.request_id])).rows[0].n,0); await auth();
+   });
    await t.test('later failure rolls back earlier row and audit; another student cannot mutate IDs',async()=>{
      const before=await read();
      await assert.rejects(save(request([{kind:'course',id:id(40),expected:null,data:cdata('Rollback')},{kind:'process',id:before.processes[0].id,expected:null,data:legacy}])));
@@ -130,6 +149,9 @@ test('SQL transactions, overlapping requests and legacy protection (synthetic Po
      await admin(); assert.equal((await db.query('select count(*)::int as n from student_classes')).rows[0].n,1); await auth();
    });
    await t.test('legacy duplicate owners remain byte-for-byte unchanged and audit cannot be erased',async()=>{
+     await admin(); await db.exec("set request.jwt.claim.sub='30000000-0000-0000-0000-000000000001'; set role authenticated");
+     const duplicate=(await read()).courses[0];
+     await assert.rejects(save(request([{kind:'course',id:duplicate.id,expected:duplicate,data:{...cdata('Duplicada'),firma:'SI'}}])),/duplicada/);
      await admin(); assert.deepEqual((await db.query("select to_jsonb(c) as row from student_courses c where materia='Duplicada' order by id")).rows,duplicates);
      await assert.rejects(db.exec('delete from siga_academic_private.history'),/inmutable/);
      await auth(); await assert.rejects(db.exec('select * from siga_academic_private.history'),/permission denied/);

@@ -5,7 +5,6 @@ import Card from "@/components/Card";
 import { useMaintenanceMode } from "@/components/MaintenanceProvider";
 import { getSupabase } from "@/lib/supabaseClient";
 import {
-  isMissingAcademicText,
   normalizeClassType,
   normalizeScheduleTime,
   normalizeSection,
@@ -235,6 +234,7 @@ export default function CourseManager({
   const [loadFailure, setLoadFailure] = useState("");
   const [savingCourses, setSavingCourses] = useState(false);
   const saveLock = useRef(false);
+  const activeOwner = useRef(userId);
   const baseline = useRef<StoredRow[]>([]);
   const pending = useRef<AcademicRequest | null>(null);
   const schedulePending = useRef<AcademicRequest | null>(null);
@@ -265,6 +265,7 @@ export default function CourseManager({
   }, [initialCourses, isDraft]);
 
   useEffect(() => {
+    activeOwner.current = userId;
     if (isDraft || !userId) return;
     let cancelled = false;
     setWriteReady(false);
@@ -515,6 +516,7 @@ export default function CourseManager({
       if (!changes.length) { setEditing(false); return; }
       pending.current = pendingRequest(pending.current, changes);
       const result = await writeAcademic(getSupabase(), pending.current);
+      if (activeOwner.current !== userId) return;
       const changed = new Map<string, StoredRow>(result.rows.map((row: StoredRow) => [row.id, row]));
       const merged = baseline.current.map(row => changed.get(row.id) || row);
       for (const row of result.rows as StoredRow[]) if (!merged.some(old => old.id === row.id)) merged.push(row);
@@ -584,6 +586,7 @@ export default function CourseManager({
           day_id: option.day_id, inicio: option.inicio, fin: option.fin, prof: option.prof || null },
       })));
       if (schedulePending.current.changes.length) await writeAcademic(getSupabase(), schedulePending.current);
+      if (activeOwner.current !== userId) return;
       schedulePending.current = null;
       await onScheduleSaved?.();
       closeModal();
@@ -595,7 +598,7 @@ export default function CourseManager({
   const controls = editing ? (
     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
       <button type="button" className="btn" disabled={editsBlocked} title={editsBlocked ? maintenance.disabledMessage : undefined} onClick={() => updateDraft((current) => [...current, { semestre: "", materia: "", firma: "", tipos: [] }])}>Agregar materia</button>
-      <button type="button" className="btn btnPrimary" disabled={editsBlocked} title={editsBlocked ? maintenance.disabledMessage : undefined} onClick={saveCourses}>{savingCourses ? "Guardando..." : pending.current ? "Reintentar guardado" : "Guardar"}</button>
+      <button type="button" className="btn btnPrimary" disabled={editsBlocked || savingCourses} title={editsBlocked ? maintenance.disabledMessage : undefined} onClick={saveCourses}>{savingCourses ? "Guardando..." : pending.current ? "Reintentar guardado" : "Guardar"}</button>
       {!isDraft && <button type="button" className="btn" onClick={() => { if (pending.current) { setMessage("Hay una solicitud sin confirmar. Reintenta o recarga para verificar."); return; } setDraft(courses); setEditing(false); }}>Cancelar</button>}
     </div>
   ) : (
@@ -738,6 +741,7 @@ export default function CourseManager({
             <button type="button" className="btn" onClick={closeModal} disabled={savingSuggestions}>Cerrar</button>
           </div>
           <div style={{ padding: 20, display: "grid", gap: 18 }}>
+            {schedulePending.current && <p role="alert">Hay una solicitud de horario sin confirmar. Reintentar conserva exactamente la selección enviada; recargá para consultar el estado guardado antes de cambiarla.</p>}
             {suggestionsLoading ? <div className="muted">Buscando coincidencias en la distribución de aulas…</div> : <>
               {!suggestions.groups.length && !suggestions.missing.length && <div className="muted">Aún no hay resultados para mostrar.</div>}
               {suggestions.groups.map((group) => (
@@ -758,7 +762,7 @@ export default function CourseManager({
                               type="radio"
                               name={`section-${normalizeSubjectName(group.materia)}-${typeGroup.key}`}
                               checked={checked}
-                              disabled={editsBlocked}
+                              disabled={editsBlocked || !!schedulePending.current}
                               onChange={() => setSelectedSuggestions((current) => {
                                 const next = { ...current };
                                 for (const option of typeGroup.options) delete next[option.tempId];

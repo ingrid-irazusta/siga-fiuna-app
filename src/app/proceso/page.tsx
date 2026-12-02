@@ -34,15 +34,6 @@ interface Row {
 
 type CourseItem = SafeProcessItem;
 
-interface Course {
-  mat?: string;
-  sem?: number;
-}
-
-interface ProcesoData {
-  items: CourseItem[];
-}
-
 interface ExoneracionResult {
   ok: boolean;
   nota: number | null;
@@ -74,30 +65,7 @@ interface ScoreRowProps {
 
 // ============= CONSTANTS =============
 
-const COURSES_KEY = "fiuna_os_current_courses_v1";
-const PROCESS_KEY = "fiuna_os_proceso_v1";
 const DEFAULT_ITEMS: CourseItem[] = [];
-function normalizeSemestre(value: unknown): number {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-
-  const raw = String(value ?? "").trim().toLowerCase();
-
-  if (!raw) return 1;
-
-  const match = raw.match(/\d+/);
-  if (match) return Number(match[0]);
-
-  if (
-    raw.includes("optativa") ||
-    raw.includes("complementaria") ||
-    raw.includes("ciclo profesional") ||
-    raw.includes("profesional")
-  ) {
-    return 5;
-  }
-
-  return 1;
-}
 
 import {
   normText,
@@ -187,6 +155,7 @@ export default function ProcesoPage() {
   const [loadError, setLoadError] = useState("");
   const [writeReady, setWriteReady] = useState(false);
   const saveLock = useRef(false);
+  const activeOwner = useRef<string | null>(null);
   const pendingSave = useRef<{ request: AcademicRequest; item: CourseItem; rows: Row[] } | null>(null);
   const [finalModalId, setFinalModalId] = useState<string | null>(null);
   const [courseSituation, setCourseSituation] = useState<"aprobada" | "conserva_firma" | "reprobada_sin_firma">("aprobada");
@@ -208,6 +177,7 @@ export default function ProcesoPage() {
         const uid = data.session.user.id;
         const snapshot = await readAcademic(supabase, uid);
         if (cancelled) return;
+        activeOwner.current = uid;
         setUserId(uid);
         setItems(reconcileProcesses(snapshot.courses, snapshot.processes, () => defaultRows(false)));
         setWriteReady(snapshot.writable);
@@ -219,6 +189,20 @@ export default function ProcesoPage() {
     void load();
     return () => { cancelled = true; };
   }, [router]);
+
+  useEffect(() => {
+    if (!userId) return;
+    const { data } = getSupabase().auth.onAuthStateChange((_event, session) => {
+      if (session?.user.id === userId) return;
+      activeOwner.current = null;
+      setWriteReady(false);
+      setItems([]);
+      setDraftRowsById({});
+      pendingSave.current = null;
+      setLoadError("La sesión cambió. Recargá para verificar los datos de la cuenta actual.");
+    });
+    return () => { data.subscription.unsubscribe(); };
+  }, [userId]);
 
   const markItemDirty = (id: string) => {
     setDirtyItems((prev) => {
@@ -241,6 +225,7 @@ export default function ProcesoPage() {
   };
 
   const addRow = (id: string) => {
+    if (pendingSave.current || saveLock.current) return;
     markItemDirty(id);
     setDraftRowsById((prev) => {
       const rows = cloneRowsDeep(prev[id] || []);
@@ -257,6 +242,7 @@ export default function ProcesoPage() {
   };
 
   const removeRow = (id: string, rid: string) => {
+    if (pendingSave.current || saveLock.current) return;
     markItemDirty(id);
     setDraftRowsById((prev) => {
       const rows = cloneRowsDeep(prev[id] || []);
@@ -268,6 +254,7 @@ export default function ProcesoPage() {
   };
 
   const addGroup = (id: string) => {
+    if (pendingSave.current || saveLock.current) return;
     markItemDirty(id);
     setDraftRowsById((prev) => {
       const rows = cloneRowsDeep(prev[id] || []);
@@ -297,6 +284,7 @@ export default function ProcesoPage() {
   };
 
   const addSubRow = (id: string, groupRid: string) => {
+    if (pendingSave.current || saveLock.current) return;
     markItemDirty(id);
     setDraftRowsById((prev) => {
       const rows = cloneRowsDeep(prev[id] || []);
@@ -317,6 +305,7 @@ export default function ProcesoPage() {
   };
 
   const removeSubRow = (id: string, groupRid: string, childRid: string) => {
+    if (pendingSave.current || saveLock.current) return;
     markItemDirty(id);
     setDraftRowsById((prev) => {
       const rows = cloneRowsDeep(prev[id] || []);
@@ -397,6 +386,7 @@ export default function ProcesoPage() {
       }
       const pending = pendingSave.current;
       const result = await writeAcademic(getSupabase(), pending.request);
+      if (activeOwner.current !== userId) return;
       const stored = result.rows[0];
       const saved = { ...pending.item, stored, originalId: stored.process_data.id, rows: pending.rows };
       setItems(previous => previous.map(it => it.id === id ? saved : it));
@@ -411,6 +401,7 @@ export default function ProcesoPage() {
   };
 
   const updateDraftRow = (itemId: string, rid: string, patch: Partial<Row>) => {
+    if (pendingSave.current || saveLock.current) return;
     markItemDirty(itemId);
     setDraftRowsById((prev) => {
       const rows = cloneRowsDeep(prev[itemId] || []);
@@ -427,6 +418,7 @@ export default function ProcesoPage() {
     childRid: string,
     patch: Partial<ChildRow>
   ) => {
+    if (pendingSave.current || saveLock.current) return;
     markItemDirty(itemId);
     setDraftRowsById((prev) => {
       const rows = cloneRowsDeep(prev[itemId] || []);
@@ -840,7 +832,7 @@ export default function ProcesoPage() {
                                 className="btn"
                                 type="button"
                                 onClick={() => saveEditing(it.id)}
-                                disabled={savingItemId !== null}
+                                disabled={savingItemId !== null || !writeReady || !!loadError || maintenance.isRestricted}
                                 style={{
                                   borderRadius: 999,
                                   fontWeight: 950,

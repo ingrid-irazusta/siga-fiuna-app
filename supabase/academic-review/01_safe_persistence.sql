@@ -1,6 +1,18 @@
 -- REVIEW ONLY. Not an automatic migration. Never enables production writes.
 -- Requires verified UUID primary keys id, user_id and the existing application columns.
 begin;
+do $$
+declare relation text; relation_id regclass;
+begin
+ if current_setting('server_encoding') <> 'UTF8' then raise exception 'Se requiere UTF8'; end if;
+ foreach relation in array array['student_courses','student_processes','student_classes'] loop
+   relation_id:=to_regclass('public.'||relation);
+   if relation_id is null then raise exception 'Falta tabla %',relation; end if;
+   if (select count(*) from pg_attribute where attrelid=relation_id and attname in ('id','user_id') and atttypid='uuid'::regtype and not attisdropped)<>2 then raise exception 'Identidades incompatibles en %',relation; end if;
+   if not exists(select 1 from pg_constraint c join pg_attribute a on a.attrelid=c.conrelid and a.attnum=c.conkey[1] where c.conrelid=relation_id and c.contype='p' and cardinality(c.conkey)=1 and a.attname='id') then raise exception 'Clave primaria id requerida en %',relation; end if;
+ end loop;
+ if not exists(select 1 from pg_attribute where attrelid='public.student_processes'::regclass and attname='process_data' and atttypid='jsonb'::regtype and not attisdropped) then raise exception 'process_data debe ser JSONB: revisar esquema antes de adaptar'; end if;
+end $$;
 create schema siga_academic_private;
 revoke all on schema siga_academic_private from public, anon, authenticated;
 create table siga_academic_private.control(singleton boolean primary key default true check(singleton), writes_enabled boolean not null default false);
@@ -21,6 +33,12 @@ alter table siga_academic_private.control enable row level security;
 
 create function siga_academic_private.name_key(value text) returns text language sql immutable set search_path=pg_catalog as $$
  select lower(regexp_replace(regexp_replace(normalize(btrim(coalesce(value,'')),NFD), U&'[\0300-\036f]','','g'),'\s+',' ','g'))
+$$;
+create function siga_academic_private.type_key(value text) returns text language sql immutable set search_path=pg_catalog as $$
+ select case siga_academic_private.name_key(value) when 'teoria' then 't' when 'teo' then 't' when 'practica' then 'p' when 'prac' then 'p' when 'laboratorio' then 'lab' else siga_academic_private.name_key(value) end
+$$;
+create function siga_academic_private.section_key(value text) returns text language sql immutable set search_path=pg_catalog as $$
+ select case when siga_academic_private.name_key(value) in ('-','—','–') then '' else siga_academic_private.name_key(value) end
 $$;
 create function siga_academic_private.valid_rows(value jsonb) returns boolean language plpgsql immutable set search_path=pg_catalog as $$
 declare r jsonb; c jsonb;
@@ -60,7 +78,7 @@ begin
  if enabled is distinct from true then raise exception 'Guardado cerrado por mantenimiento'; end if;
  -- Old clients must be stopped BEFORE enabling this protocol, including PUBLIC grants.
  foreach relation in array array['public.student_courses','public.student_processes','public.student_classes'] loop
-   if has_table_privilege('authenticated',relation,'INSERT,UPDATE,DELETE') then raise exception 'Corte de clientes antiguos pendiente'; end if;
+   if has_table_privilege('authenticated',relation,'INSERT,UPDATE,DELETE') or has_any_column_privilege('authenticated',relation,'INSERT,UPDATE') then raise exception 'Corte de clientes antiguos pendiente'; end if;
  end loop;
  legacy:=to_regprocedure('public.configure_new_cycle(jsonb,jsonb,text,text,boolean,boolean)');
  if legacy is not null and has_function_privilege('authenticated',legacy,'EXECUTE') then raise exception 'Ciclo destructivo todavia habilitado'; end if;
@@ -86,7 +104,7 @@ begin
        insert into public.student_courses(id,user_id,materia,semestre,firma,tipos)
        values(ident,u,btrim(d->>'materia'),d->>'semestre',d->>'firma',array(select jsonb_array_elements_text(d->'tipos')));
      else
-       update public.student_courses set materia=btrim(d->>'materia'),semestre=d->>'semestre',firma=d->>'firma',tipos=array(select jsonb_array_elements_text(d->'tipos')) where id=ident and user_id=u;
+       update public.student_courses set materia=d->>'materia',semestre=d->>'semestre',firma=d->>'firma',tipos=array(select jsonb_array_elements_text(d->'tipos')) where id=ident and user_id=u;
      end if;
      select to_jsonb(c) into saved from public.student_courses c where c.id=ident and c.user_id=u;
    elsif kind='process' then
@@ -101,6 +119,7 @@ begin
        insert into public.student_processes(id,user_id,materia,process_data,updated_at) values(ident,u,siga_academic_private.name_key(d->>'nombre'),d,clock_timestamp());
      else
        if (d-'rows') is distinct from ((old->'process_data')-'rows') then raise exception 'La identidad y los campos historicos no se reemplazan'; end if;
+       if d=old->'process_data' then result:=result||jsonb_build_array(old); continue; end if;
        update public.student_processes set process_data=d,updated_at=clock_timestamp() where id=ident and user_id=u;
      end if;
      select to_jsonb(p) into saved from public.student_processes p where p.id=ident and p.user_id=u;
@@ -110,7 +129,7 @@ begin
      if (select count(*) from public.student_courses c where c.user_id=u and siga_academic_private.name_key(c.materia)=siga_academic_private.name_key(d->>'materia'))<>1 then raise exception 'Materia inexistente o ambigua'; end if;
      select c.id into duplicate_id from public.student_classes c where c.user_id=u
        and siga_academic_private.name_key(c.materia)=siga_academic_private.name_key(d->>'materia')
-       and c.tipo=d->>'tipo' and siga_academic_private.name_key(c.seccion)=siga_academic_private.name_key(d->>'seccion')
+       and siga_academic_private.type_key(c.tipo)=siga_academic_private.type_key(d->>'tipo') and siga_academic_private.section_key(c.seccion)=siga_academic_private.section_key(d->>'seccion')
        and c.day_id=(d->>'day_id')::integer and c.inicio=(d->>'inicio')::time and c.fin=(d->>'fin')::time order by c.id limit 1;
      if duplicate_id is not null then
        select to_jsonb(c) into saved from public.student_classes c where c.id=duplicate_id;

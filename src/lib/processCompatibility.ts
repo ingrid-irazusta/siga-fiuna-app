@@ -24,6 +24,12 @@ export function reconcileProcesses(courses: StoredRow[], processes: StoredRow[],
       warning: valid ? undefined : "Formato histórico no convertible con certeza. Conservado íntegramente; edición bloqueada." };
   });
   const seen = new Set<string>();
+  for (const item of items) {
+    if (items.some(other => other.id !== item.id && ((item.originalId && other.originalId === item.originalId) ||
+      (academicName(other.nombre) === academicName(item.nombre) && other.semestre === item.semestre)))) {
+      item.warning = "Identificación histórica duplicada. Se conservan todas las filas; edición bloqueada.";
+    }
+  }
   for (const course of courses) {
     const name = String(course.materia || "");
     const normalized = academicName(name);
