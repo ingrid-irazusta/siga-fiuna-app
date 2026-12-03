@@ -19,8 +19,16 @@ export async function readOriginalRows(client: SupabaseClient, userId: string, t
     if (total !== undefined && total !== count) throw new Error("Los datos cambiaron durante la carga. Volvé a consultar.");
     total = count!;
     for (const row of data) {
-      if (!row || typeof row.id !== "string" || row.user_id !== userId || ids.has(row.id)) throw new Error("Respuesta incompleta o de otra cuenta.");
-      ids.add(row.id); rows.push(row);
+      if (!row || row.user_id !== userId) throw new Error("Respuesta incompleta o de otra cuenta: propietario no verificable.");
+      // Legacy process primary keys can be numeric. Normalize only the read
+      // representation, never the stored record or user identity. Unsafe integers
+      // cannot be recovered losslessly from JSON and must remain rejected.
+      const id = typeof row.id === "string" && row.id.trim() ? row.id
+        : table === "student_processes" && typeof row.id === "number" && Number.isSafeInteger(row.id)
+          ? String(row.id) : null;
+      if (id === null) throw new Error(`Identificador incompatible en ${table}. No se pudo verificar la carga completa.`);
+      if (ids.has(id)) throw new Error(`Identificador repetido durante la lectura de ${table}. Volvé a consultar.`);
+      ids.add(id); rows.push({ ...row, id });
     }
     if (rows.length === total) break;
     if (!data.length || data.length !== 500 || rows.length > total) throw new Error("Lectura parcial. No se ocultaron registros como si no existieran.");

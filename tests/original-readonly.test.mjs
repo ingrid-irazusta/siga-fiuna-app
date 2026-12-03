@@ -61,6 +61,34 @@ test('malformed notes never produce a partial or zero indicator',async()=>{
  await assert.rejects(readOriginalNoteIndicators(client({student_notes:[{...note('1'),nota6:undefined}]}),uid),/incompletas/);
 });
 
+test('numeric legacy process IDs load through academic snapshot and reconciliation without mutation or writes',async()=>{
+ const rows=[{rid:'p1',label:'Parcial',peso:40,min:50,pct:75}];
+ const processes=[{id:123,user_id:uid,materia:'Fisica',process_data:{id:'fisica|2',nombre:'Fisica',semestre:2,rows}}];
+ const before=JSON.stringify(processes);
+ const c=client({student_courses:[],student_processes:processes});
+ const snapshot=await readAcademic(c,uid);
+ assert.equal(snapshot.writable,false);
+ assert.equal(snapshot.processes[0].id,'123');
+ const [item]=reconcileProcesses(snapshot.courses,snapshot.processes,()=>[]);
+ assert.equal(item.id,'record:123');assert.equal(item.originalId,'fisica|2');assert.equal(item.rows[0].pct,75);
+ assert.equal(JSON.stringify(processes),before);
+});
+
+test('numeric ID compatibility retains ownership, session, completeness and duplicate protections',async()=>{
+ const row={id:123,user_id:uid};
+ const read=(records,options={})=>readOriginalRows(client({student_processes:records},options),uid,'student_processes');
+ await assert.rejects(read([{...row,user_id:'other'}]),/cuenta/);
+ await assert.rejects(read([row],{switchUser:true}),/Sesión/);
+ await assert.rejects(read([row],{count:2}),/parcial/);
+ await assert.rejects(read([row,{...row,id:'123'}]),/repetido/);
+ for(const id of [null,undefined,'',false,1.5,NaN,Infinity,Number.MAX_SAFE_INTEGER+1,{}]) {
+   await assert.rejects(read([{...row,id}]),/Identificador incompatible/);
+ }
+ await assert.rejects(readOriginalRows(client({student_courses:[row]}),uid,'student_courses'),/Identificador incompatible/);
+ const many=Array.from({length:570},(_,id)=>({id,user_id:uid}));
+ assert.equal((await read(many)).length,570);
+});
+
 test('historical rows and group subinstances retain exact scores and weights, including real zero',()=>{
  const data={rows:[{rid:'p1',label:'Parcial',peso:40,min:50,pct:0},
    {rid:'g',label:'Laboratorios',peso:60,min:50,pct:80,isGroup:true,children:[{rid:'l1',label:'Laboratorio 1',peso:60,pct:80}]}]};
