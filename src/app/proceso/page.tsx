@@ -9,6 +9,7 @@ import { useMaintenanceMode } from "@/components/MaintenanceProvider";
 import { getSupabase } from "@/lib/supabaseClient";
 import BigModal from "../proceso/components/BigModal";
 import InfoTip from "../proceso/components/InfoTip";
+import HistoricalProcessRead from "./components/HistoricalProcessRead";
 
 import { readAcademic, writeAcademic, pendingRequest, type AcademicRequest } from "@/lib/academicPersistence";
 import { reconcileProcesses, processDataForSave, type SafeProcessItem } from "@/lib/processCompatibility";
@@ -327,6 +328,7 @@ export default function ProcesoPage() {
   const totals: Totals = useMemo(() => {
     let hab = 0;
     for (const it of items) {
+      if (it.unresolved) continue;
       const t = calcProcessTotal(it.rows);
       if (t >= 50) hab++;
     }
@@ -533,6 +535,7 @@ export default function ProcesoPage() {
         </div>
       )}
       {items.map((it) => {
+        if (it.unresolved) return <HistoricalProcessRead key={it.id} item={it} />;
         const withLab = !!it.withLab;
         const isEditing = !!editingItems[it.id];
         const rows = isEditing

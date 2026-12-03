@@ -9,7 +9,7 @@ const originalURL=url((await source('originalAcademicRead')).replace('"./finalNo
 const {readOriginalRows,readOriginalNoteIndicators}=await import(originalURL);
 const repoURL=url((await source('academicPersistence')).replace('"./originalAcademicRead"',JSON.stringify(originalURL)));
 const {readAcademic}=await import(repoURL);
-const {reconcileProcesses}=await import(url((await source('processCompatibility')).replace('"./academicPersistence"',JSON.stringify(repoURL))));
+const {reconcileProcesses,readProcessData,processDataForSave}=await import(url((await source('processCompatibility')).replace('"./academicPersistence"',JSON.stringify(repoURL))));
 const uid='synthetic-owner';
 function client(tables, options={}) {
  let authCalls=0; const calls=[];
@@ -59,4 +59,55 @@ test('both historical logical IDs and detached processes stay visible without da
 });
 test('malformed notes never produce a partial or zero indicator',async()=>{
  await assert.rejects(readOriginalNoteIndicators(client({student_notes:[{...note('1'),nota6:undefined}]}),uid),/incompletas/);
+});
+
+test('historical rows and group subinstances retain exact scores and weights, including real zero',()=>{
+ const data={rows:[{rid:'p1',label:'Parcial',peso:40,min:50,pct:0},
+   {rid:'g',label:'Laboratorios',peso:60,min:50,pct:80,isGroup:true,children:[{rid:'l1',label:'Laboratorio 1',peso:60,pct:80}]}]};
+ const before=JSON.stringify(data);
+ const read=readProcessData(data);
+ assert.equal(read.unresolved,false); assert.equal(read.rows[0].pct,0);
+ assert.equal(read.rows[1].children[0].pct,80); assert.equal(read.rows[1].children[0].peso,60);
+ assert.equal(JSON.stringify(data),before);
+ read.rows[1].children[0].pct=1;
+ assert.equal(JSON.stringify(data),before,'view rows must not mutate persisted objects');
+});
+
+test('JSON-encoded documents and unambiguous numeric strings adapt only on reading',()=>{
+ const data=JSON.stringify({id:'fisica|2',nombre:'Fisica',semestre:2,rows:[{rid:'p1',label:'Parcial',peso:'40',min:'50',pct:'75'}]});
+ const stored={id:'p',user_id:uid,materia:'Fisica',process_data:data};
+ const [item]=reconcileProcesses([], [stored],()=>[]);
+ assert.equal(item.unresolved,false); assert.equal(item.rows[0].pct,75);
+ assert.equal(item.originalId,'fisica|2'); assert.equal(stored.process_data,data);
+ assert.throws(()=>processDataForSave(item,item.rows),/lectura/);
+});
+
+test('legacy scores/mins remain visible without guessing missing weights or score scales',()=>{
+ const data={id:'fisica|2',scores:{p1:27,t1:8},mins:{p1:15},custom:{weights:{p1:40}}};
+ const before=JSON.stringify(data);
+ const result=readProcessData(data);
+ assert.equal(result.unresolved,true); assert.deepEqual(result.rows,[]);
+ assert.equal(result.data.scores.p1,27); assert.equal(result.data.mins.p1,15);
+ assert.equal(JSON.stringify(data),before);
+});
+
+test('missing, malformed, conflicting and out-of-range values never become calculated zeros',()=>{
+ const row={rid:'p',label:'Parcial',peso:40,min:50,pct:75};
+ const cases=[null,'invalid JSON',[],{rows:[]},...['',null,undefined,false,'n/a','1,5',101,-1].map(pct=>({rows:[{...row,pct}]})),
+   {rows:[row,row]}, {rows:[{...row,children:[{rid:'c',label:'Child',peso:40,pct:75}]}]},
+   {rows:[row],scores:{p:12}}, {rows:[{...row,min:undefined}]},
+   {rows:[{...row,isGroup:true,children:[{rid:'c',label:'Child',peso:40,pct:null}]}]}];
+ for(const data of cases){const result=readProcessData(data);assert.equal(result.unresolved,true);assert.deepEqual(result.rows,[]);}
+});
+
+test('unresolved historical screen renders stored values, nested instances and unknown status',async()=>{
+ const {createRequire}=await import('node:module'); const require=createRequire(import.meta.url);
+ const React=require('react'); const {renderToStaticMarkup}=require('react-dom/server');
+ const code=await readFile(new URL('../src/app/proceso/components/HistoricalProcessRead.tsx',import.meta.url),'utf8');
+ const js=ts.transpileModule(code,{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React}}).outputText;
+ const module={exports:{}};new Function('require','module','exports','React',js)(require,module,module.exports,React);
+ const html=renderToStaticMarkup(React.createElement(module.exports.default,{item:{nombre:'Sintética',historicalData:{scores:{p1:27},rows:[{label:'Laboratorio',children:[{label:'Ensayo',pct:null,peso:12}]}]}}}));
+ assert.match(html,/27/);assert.match(html,/12/);assert.match(html,/Ensayo/);assert.match(html,/Sin dato/);assert.match(html,/no determinables/);
+ const page=await readFile(new URL('../src/app/proceso/page.tsx',import.meta.url),'utf8');
+ assert.ok(page.indexOf('if (it.unresolved) return <HistoricalProcessRead')<page.indexOf('const total = calcProcessTotal(rows);',page.indexOf('{items.map((it)')));
 });
