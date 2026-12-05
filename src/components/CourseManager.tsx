@@ -12,6 +12,7 @@ import {
 } from "@/lib/academicDataNormalization";
 
 import { readAcademic, writeAcademic, courseChanges, pendingRequest, type AcademicRequest, type StoredRow } from "@/lib/academicPersistence";
+import { watchAcademicEditing } from "@/lib/academicEditingUpdates";
 
 export type CourseRow = {
   id?: string;
@@ -232,15 +233,19 @@ export default function CourseManager({
   const isDraft = mode === "draft";
   const maintenance = useMaintenanceMode();
   const [writeReady, setWriteReady] = useState(false);
+  const [reloadVersion, setReloadVersion] = useState(0);
+  const preserveDraft = useRef(false);
   const [readingOriginals, setReadingOriginals] = useState(true);
   const [loadFailure, setLoadFailure] = useState("");
   const [savingCourses, setSavingCourses] = useState(false);
   const saveLock = useRef(false);
   const activeOwner = useRef(userId);
   const baseline = useRef<StoredRow[]>([]);
+  const academicEpoch = useRef<string | undefined>(undefined);
   const pending = useRef<AcademicRequest | null>(null);
   const schedulePending = useRef<AcademicRequest | null>(null);
-  const editsBlocked = maintenance.isRestricted || (!isDraft && (!writeReady || !!loadFailure));
+  const academicRestricted = maintenance.isRestricted && (isDraft || process.env.NEXT_PUBLIC_ACADEMIC_EDIT_V2 !== "true" || !writeReady);
+  const editsBlocked = academicRestricted || (!isDraft && (!writeReady || !!loadFailure));
   const [courses, setCourses] = useState<CourseRow[]>(initialCourses);
   const [draft, setDraft] = useState<CourseRow[]>(initialCourses);
   const [newCourseSemester, setNewCourseSemester] = useState("");
@@ -258,6 +263,15 @@ export default function CourseManager({
   const [activeAutocomplete, setActiveAutocomplete] = useState<number | null>(null);
   const [highlightedSuggestion, setHighlightedSuggestion] = useState(0);
   const namesLoaded = useRef(false);
+  preserveDraft.current = editing || !!pending.current || saveLock.current;
+
+  useEffect(() => {
+    if (isDraft || !userId || process.env.NEXT_PUBLIC_ACADEMIC_EDIT_V2 !== "true") return;
+    return watchAcademicEditing(userId, () => {
+      if (preserveDraft.current) { setMessage("Hay una actualización pendiente de verificar. Tu borrador se conserva; un conflicto no sobrescribirá otros cambios."); return; }
+      setReloadVersion(value => value + 1);
+    });
+  }, [isDraft, userId]);
 
   useEffect(() => {
     if (!isDraft) return;
@@ -267,6 +281,7 @@ export default function CourseManager({
   }, [initialCourses, isDraft]);
 
   useEffect(() => {
+    if (!isDraft && activeOwner.current === userId && preserveDraft.current) return;
     activeOwner.current = userId;
     if (isDraft || !userId) return;
     let cancelled = false;
@@ -280,12 +295,13 @@ export default function CourseManager({
     void readAcademic(getSupabase(), userId, false).then(snapshot => {
       if (cancelled) return;
       baseline.current = snapshot.courses;
+      academicEpoch.current = snapshot.epoch;
       const rows = snapshot.courses.map(toCourseRow);
       setCourses(rows); setDraft(rows); setWriteReady(snapshot.writable);
     }).catch(error => { if (!cancelled) setLoadFailure(error instanceof Error ? error.message : "Carga fallida. Guardado bloqueado."); })
       .finally(() => { if (!cancelled) setReadingOriginals(false); });
     return () => { cancelled = true; };
-  }, [isDraft, userId, initialCourses]);
+  }, [isDraft, userId, initialCourses, reloadVersion]);
 
   const activeQuery = activeAutocomplete === null
     ? ""
@@ -518,25 +534,31 @@ export default function CourseManager({
     try {
       const changes = pending.current?.changes || courseChanges(baseline.current, draft);
       if (!changes.length) { setEditing(false); return; }
-      pending.current = pendingRequest(pending.current, changes);
-      const result = await writeAcademic(getSupabase(), pending.current);
+      pending.current = pending.current || { ...pendingRequest(null, changes), epoch: academicEpoch.current };
+      const result = await writeAcademic(getSupabase(), pending.current, userId);
       if (activeOwner.current !== userId) return;
       const changed = new Map<string, StoredRow>(result.rows.map((row: StoredRow) => [row.id, row]));
       const merged = baseline.current.map(row => changed.get(row.id) || row);
       for (const row of result.rows as StoredRow[]) if (!merged.some(old => old.id === row.id)) merged.push(row);
       baseline.current = merged;
+      academicEpoch.current = result.epoch;
       pending.current = null;
       const clean = merged.map(toCourseRow);
       setCourses(clean); setDraft(clean); setEditing(false);
       onCoursesChange?.(clean);
       setMessage("Cambios confirmados. Las materias anteriores y sus evaluaciones se conservaron.");
-      if (clean.length) await openSections(clean);
+      // The academic writer does not enable the independent class writer.
+      if (clean.length && process.env.NEXT_PUBLIC_ACADEMIC_EDIT_V2 !== "true") await openSections(clean);
     } catch (error) {
       setMessage((error instanceof Error ? error.message : "Guardado no confirmado.") + " No se descarta el borrador. Reintentar conserva la solicitud original; ante conflicto, recarga.");
     } finally { saveLock.current = false; setSavingCourses(false); }
   };
 
   const saveSelectedClasses = async () => {
+    if (!isDraft && process.env.NEXT_PUBLIC_ACADEMIC_EDIT_V2 === "true") {
+      setMessage("Las materias se guardan aquí. Para modificar clases, utilizá Horario.");
+      return;
+    }
     if (editsBlocked) {
       setMessage(maintenance.actionMessage);
       return;
@@ -628,7 +650,7 @@ export default function CourseManager({
             {displayedCourses.map((course, index) => (
               <tr key={course.id || index}>
                 <td className={isDraft ? "draftCourseSemesterCell" : undefined}>{editing ? (
-                  <select className="fakeInput draftCourseCompactSelect" value={course.semestre} disabled={editsBlocked} title={editsBlocked ? maintenance.disabledMessage : course.semestre} onChange={(event) => updateDraft((current) => current.map((item, i) => i === index ? { ...item, semestre: event.target.value } : item))}>
+                  <select className="fakeInput draftCourseCompactSelect" value={course.semestre} disabled={editsBlocked || (!isDraft && !!course.id && process.env.NEXT_PUBLIC_ACADEMIC_EDIT_V2 === "true")} title={editsBlocked ? maintenance.disabledMessage : "El semestre de una materia guardada se conserva para proteger sus vinculaciones."} onChange={(event) => updateDraft((current) => current.map((item, i) => i === index ? { ...item, semestre: event.target.value } : item))}>
                     <option value="">{isDraft ? "—" : "Seleccionar"}</option>
                     {SEMESTER_OPTIONS.map((option) => <option key={option} value={option}>{option}</option>)}
                   </select>
@@ -643,7 +665,7 @@ export default function CourseManager({
                         aria-autocomplete="list"
                         aria-expanded={activeAutocomplete === index}
                         autoComplete="off"
-                        disabled={editsBlocked}
+                        disabled={editsBlocked || (!isDraft && !!course.id && process.env.NEXT_PUBLIC_ACADEMIC_EDIT_V2 === "true")}
                         title={editsBlocked ? maintenance.disabledMessage : course.materia}
                         onFocus={() => { setActiveAutocomplete(index); setHighlightedSuggestion(0); void loadCourseNames(); }}
                         onChange={(event) => { updateDraft((current) => current.map((item, i) => i === index ? { ...item, materia: event.target.value } : item)); setActiveAutocomplete(index); setHighlightedSuggestion(0); }}
@@ -720,6 +742,7 @@ export default function CourseManager({
       </div>
       {!isDraft && !(editing ? draft.length : courses.length) && <div className="muted">Aún no agregaste materias.</div>}
       {loadFailure && <p role="alert">{loadFailure}</p>}
+      {!isDraft && editing && process.env.NEXT_PUBLIC_ACADEMIC_EDIT_V2 === "true" && <p>Podés agregar materias y corregir la firma. Los nombres y semestres ya guardados se conservan para no desvincular evaluaciones ni horarios.</p>}
       {!isDraft && !writeReady && !loadFailure && <p>Modo temporal de solo lectura. Tus materias se conservan; la edición sigue en mantenimiento.</p>}
       {message && <div className="muted" role="status">{message}</div>}
       {embedded && isDraft && (

@@ -2,12 +2,16 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { readOriginalRows } from "./originalAcademicRead";
 
 export type StoredRow = { id: string; user_id: string; [key: string]: unknown };
-export type AcademicSnapshot = { user_id: string; writable: boolean; courses: StoredRow[]; processes: StoredRow[] };
-export type AcademicChange = { kind: "course" | "process" | "class"; id: string; expected: StoredRow | null; data: Record<string, unknown> };
-export type AcademicRequest = { request_id: string; changes: AcademicChange[] };
+export type AcademicSnapshot = { user_id: string; writable: boolean; courses: StoredRow[]; processes: StoredRow[]; epoch?: string };
+export type AcademicChange = { kind: "course" | "process" | "class"; id: string; expected: StoredRow | null; data: Record<string, unknown>; removed?: string[]; reason?: string; restore_event?: string };
+export type AcademicRequest = { request_id: string; changes: AcademicChange[]; epoch?: string };
 
 export async function readAcademic(client: SupabaseClient, userId: string, includeProcesses = true): Promise<AcademicSnapshot> {
   try {
+    if (process.env.NEXT_PUBLIC_ACADEMIC_EDIT_V2 === "true") {
+      const { readEditingSnapshot } = await import("./academicEditing");
+      return await readEditingSnapshot(client, userId, includeProcesses);
+    }
     const courses = await readOriginalRows(client, userId, "student_courses");
     const processes = includeProcesses ? await readOriginalRows(client, userId, "student_processes") : [];
     return { user_id: userId, writable: false, courses, processes };
@@ -16,7 +20,12 @@ export async function readAcademic(client: SupabaseClient, userId: string, inclu
   }
 }
 
-export async function writeAcademic(client: SupabaseClient, request: AcademicRequest) {
+export async function writeAcademic(client: SupabaseClient, request: AcademicRequest, owner?: string) {
+  if (process.env.NEXT_PUBLIC_ACADEMIC_EDIT_V2 === "true") {
+    if (!owner) throw new Error("Propietario requerido para guardar.");
+    const { writeEditing } = await import("./academicEditing");
+    return writeEditing(client, owner, request);
+  }
   const { data, error } = await client.rpc("save_academic_changes_v1", { p_request: request });
   if (error) throw new Error(error.message || "No se confirmó el guardado.");
   if (data?.ok !== true || data.request_id !== request.request_id || !Array.isArray(data.rows) || data.rows.length !== request.changes.length ||

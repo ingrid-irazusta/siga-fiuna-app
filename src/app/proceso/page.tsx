@@ -10,6 +10,7 @@ import { getSupabase } from "@/lib/supabaseClient";
 import BigModal from "../proceso/components/BigModal";
 import InfoTip from "../proceso/components/InfoTip";
 import HistoricalProcessRead from "./components/HistoricalProcessRead";
+import { watchAcademicEditing } from "@/lib/academicEditingUpdates";
 
 import { readAcademic, writeAcademic, pendingRequest, type AcademicRequest } from "@/lib/academicPersistence";
 import { reconcileProcesses, processDataForSave, type SafeProcessItem } from "@/lib/processCompatibility";
@@ -155,6 +156,10 @@ export default function ProcesoPage() {
   const [processSaveError, setProcessSaveError] = useState("");
   const [loadError, setLoadError] = useState("");
   const [writeReady, setWriteReady] = useState(false);
+  const processRestricted = maintenance.isRestricted && (process.env.NEXT_PUBLIC_ACADEMIC_EDIT_V2 !== "true" || !writeReady);
+  const syncInFlight = useRef(false);
+  const editingBusy = useRef(false);
+  const academicEpoch = useRef<string | undefined>(undefined);
   const saveLock = useRef(false);
   const activeOwner = useRef<string | null>(null);
   const pendingSave = useRef<{ request: AcademicRequest; item: CourseItem; rows: Row[] } | null>(null);
@@ -182,6 +187,7 @@ export default function ProcesoPage() {
         setUserId(uid);
         setItems(reconcileProcesses(snapshot.courses, snapshot.processes, () => defaultRows(false)));
         setWriteReady(snapshot.writable);
+        academicEpoch.current = snapshot.epoch;
         setDirtyItems({});
       } catch (error) {
         if (!cancelled) setLoadError(error instanceof Error ? error.message : "Carga fallida. Guardado bloqueado.");
@@ -215,15 +221,27 @@ export default function ProcesoPage() {
   };
 
   const syncFromInicio = async () => {
-    if (!userId || Object.values(editingItems).some(Boolean) || saveLock.current) return;
+    if (!userId || editingBusy.current || syncInFlight.current) return;
+    syncInFlight.current = true;
     setWriteReady(false);
     try {
       const snapshot = await readAcademic(getSupabase(), userId);
+      if (activeOwner.current !== userId || editingBusy.current) return;
       setItems(reconcileProcesses(snapshot.courses, snapshot.processes, () => defaultRows(false)));
       setWriteReady(snapshot.writable);
+      academicEpoch.current = snapshot.epoch;
       setLoadError("");
-    } catch (error) { setLoadError(error instanceof Error ? error.message : "Carga fallida."); }
+    } catch (error) { if (activeOwner.current === userId) setLoadError(error instanceof Error ? error.message : "Carga fallida."); }
+    finally { syncInFlight.current = false; }
   };
+
+  editingBusy.current = Object.values(editingItems).some(Boolean) || saveLock.current || !!pendingSave.current;
+  const syncRef = useRef(syncFromInicio);
+  syncRef.current = syncFromInicio;
+  useEffect(() => {
+    if (!userId || process.env.NEXT_PUBLIC_ACADEMIC_EDIT_V2 !== "true") return;
+    return watchAcademicEditing(userId, () => { void syncRef.current(); });
+  }, [userId]);
 
   const addRow = (id: string) => {
     if (pendingSave.current || saveLock.current) return;
@@ -343,7 +361,7 @@ export default function ProcesoPage() {
     }));
   };
   const startEditing = (it: CourseItem) => {
-    if (!writeReady || loadError || maintenance.isRestricted || it.warning || pendingSave.current) return;
+    if (!writeReady || loadError || processRestricted || it.warning || pendingSave.current) return;
     setDraftRowsById((prev) => ({
       ...prev,
       [it.id]: cloneRowsDeep(it.rows),
@@ -374,7 +392,7 @@ export default function ProcesoPage() {
   const saveEditing = async (id: string) => {
     const current = items.find(it => it.id === id);
     const draft = draftRowsById[id];
-    if (!userId || !current || !draft || saveLock.current || !writeReady || loadError || maintenance.isRestricted || current.warning) return;
+    if (!userId || !current || !draft || saveLock.current || !writeReady || loadError || processRestricted || current.warning) return;
     if (!dirtyItems[id] && !pendingSave.current) { cancelEditing(id); return; }
     if (pendingSave.current && pendingSave.current.item.id !== id) return;
     saveLock.current = true;
@@ -382,13 +400,18 @@ export default function ProcesoPage() {
     try {
       if (!pendingSave.current) {
         const data = processDataForSave(current, cloneRowsDeep(draft));
-        pendingSave.current = { item: current, rows: cloneRowsDeep(draft), request: pendingRequest(null, [{
+        const removed = current.rows.flatMap(r => [r.rid, ...(r.children ?? []).map(c => c.rid)])
+          .filter(rid => !draft.some(r => r.rid === rid || r.children?.some(c => c.rid === rid)));
+        if (removed.length && !window.confirm(`Se quitarán ${removed.length} instancias del proceso vigente. Sus valores quedarán en el historial recuperable. ¿Confirmás el guardado?`)) return;
+        pendingSave.current = { item: current, rows: cloneRowsDeep(draft), request: { ...pendingRequest(null, [{
           kind: "process", id: current.stored?.id || crypto.randomUUID(), expected: current.stored || null, data,
-        }]) };
+          removed, reason: removed.length ? "Eliminación explícita de instancias confirmada por el usuario" : "Corrección de evaluación",
+        }]), epoch: academicEpoch.current } };
       }
       const pending = pendingSave.current;
-      const result = await writeAcademic(getSupabase(), pending.request);
+      const result = await writeAcademic(getSupabase(), pending.request, userId);
       if (activeOwner.current !== userId) return;
+      academicEpoch.current = result.epoch;
       const stored = result.rows[0];
       const saved = { ...pending.item, stored, originalId: stored.process_data.id, rows: pending.rows };
       setItems(previous => previous.map(it => it.id === id ? saved : it));
@@ -816,7 +839,7 @@ export default function ProcesoPage() {
                             <button
                               className="btn"
                               type="button"
-                              disabled={!writeReady || !!it.warning || maintenance.isRestricted || !!pendingSave.current}
+                              disabled={!writeReady || !!it.warning || processRestricted || !!pendingSave.current}
                               onClick={() => startEditing(it)}
                               style={{
                                 borderRadius: 999,
@@ -835,7 +858,7 @@ export default function ProcesoPage() {
                                 className="btn"
                                 type="button"
                                 onClick={() => saveEditing(it.id)}
-                                disabled={savingItemId !== null || !writeReady || !!loadError || maintenance.isRestricted}
+                                disabled={savingItemId !== null || !writeReady || !!loadError || processRestricted}
                                 style={{
                                   borderRadius: 999,
                                   fontWeight: 950,
