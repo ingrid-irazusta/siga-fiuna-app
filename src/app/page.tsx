@@ -16,7 +16,7 @@ import {
 } from "@/lib/firstUseDemo";
 import { isMissingAcademicText } from "@/lib/academicDataNormalization";
 import { getSupabase } from "@/lib/supabaseClient";
-import { readOriginalNoteIndicators } from "@/lib/originalAcademicRead";
+import { loadFinalNotes } from "@/lib/finalNotesRepository";
 import { computeFinalNoteKpis } from "@/lib/finalNotesModel";
 import { watchFinalNotes } from "@/lib/finalNotesUpdates";
 import { Session } from "@supabase/supabase-js";
@@ -146,7 +146,7 @@ async function computeNotasKpis(
 ): Promise<{ promedioStr: string; aprobadas: number; total: number; progresoPct: number; faltan: number; pendientesRevision: number; error: boolean; archiveWarning: boolean }> {
   try {
     const supabase = getSupabase();
-    const snapshot = await readOriginalNoteIndicators(supabase, userId);
+    const snapshot = await loadFinalNotes(supabase, userId);
 
     // Obtener la lista completa de materias desde la BD de malla (API interna)
     const materiasMallaSet = new Set<string>();
@@ -1377,12 +1377,11 @@ export default function Page() {
             right={<span className="pill mono">Promedio&nbsp;{notasKpis.error ? "—" : notasKpis.promedioStr}</span>}
           >
             <div style={{ display: "grid", gap: 10 }}>
-              <div className="muted">Según notas guardadas. Las aprobaciones manuales de Malla son independientes.</div>
               {notasKpis.archiveWarning && <div role="status">El archivo histórico requiere revisión. Se muestran las notas vigentes del modelo nuevo.</div>}
               {notasKpis.error && <div role="status">No se pudieron verificar las notas. Recargá para consultar los indicadores.</div>}
               {notasKpis.pendientesRevision > 0 && <div role="status">Hay {notasKpis.pendientesRevision} registro(s) histórico(s) pendientes de identificación o revisión. El promedio incluye sus notas; las aprobaciones requieren una materia identificada sin conflictos.</div>}
               <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between" }}>
-                <div style={{ fontWeight: 900, color: "var(--text)" }}>Aprobaciones con nota registrada</div>
+                <div style={{ fontWeight: 900, color: "var(--text)" }}>Materias aprobadas</div>
                 <div style={{ fontWeight: 950, fontSize: 18 }}>{notasKpis.error ? "—" : `${notasKpis.aprobadas}/${notasKpis.total}`}</div>
               </div>
 
@@ -1391,8 +1390,7 @@ export default function Page() {
               </div>
 
               <div className="metaLine" style={{ justifyContent: "space-between" }}>
-                <span>Avance según notas guardadas: <span className="mono">{notasKpis.error ? "—" : `${Math.round(notasKpis.progresoPct || 0)}%`}</span></span>
-                <span>Sin aprobación registrada en notas: <span className="mono">{notasKpis.error ? "—" : notasKpis.faltan}</span></span>
+                <span>Avance: <span className="mono">{notasKpis.error ? "—" : `${Math.round(notasKpis.progresoPct || 0)}%`}</span></span>
               </div>
             </div>
           </Card>
