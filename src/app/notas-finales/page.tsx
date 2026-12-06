@@ -8,6 +8,7 @@ import { loadFinalNotes, saveFinalNotes } from "../../lib/finalNotesRepository";
 import { watchFinalNotes, notifyFinalNotesChanged } from "../../lib/finalNotesUpdates";
 
 import { curriculumRows, assertCurriculumIdentity } from "../../lib/finalNotesPresentation";
+import { finalNotesSaveIntent } from "../../lib/finalNotesSaveIntent";
 
 
 interface Profile {
@@ -315,10 +316,8 @@ export default function NotasFinalesPage() {
     try {
       const changes = buildChanges(baseline, rows, () => crypto.randomUUID());
       if (!changes.length) { setIsEditing(false); return; }
-      const deletions = changes.flatMap(c => c.operations).filter(o => o.kind === "delete").length;
-      if (deletions && !window.confirm(`Vas a eliminar explícitamente ${deletions} oportunidad(es). Quedarán en el historial. ¿Confirmás?`)) return;
-      const reason = window.prompt("Motivo del registro o corrección (queda en el historial):");
-      if (!reason?.trim()) return;
+      const { reason, confirmation } = finalNotesSaveIntent(baseline, changes);
+      if (confirmation && !window.confirm(confirmation)) return;
       setSavingAll(true);
       setGlobalSaveStatus("saving");
       submitted = true;
@@ -559,8 +558,9 @@ export default function NotasFinalesPage() {
                           <div className="nfAttemptsRead" aria-label={`Notas de ${r.materia}`}>
                             {validAttempts(r.attempts).map((attempt) => (
                               <span
-                                className="nfAttemptChip"
+                                className="nfAttemptNumber"
                                 key={attempt.attemptNumber}
+                                style={{ gridColumn: (attempt.attemptNumber - 1) % 3 + 1, gridRow: Math.ceil(attempt.attemptNumber / 3) }}
                                 title={`Oportunidad ${attempt.attemptNumber}`}
                               >
                                 {attempt.nota}
@@ -747,11 +747,20 @@ export default function NotasFinalesPage() {
           padding: 10px;
         }
 
-        .nfAttemptsEditor,
-        .nfAttemptsRead {
+        .nfAttemptsEditor {
           display: flex;
           flex-wrap: wrap;
           gap: 8px;
+        }
+
+        .nfAttemptsRead {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          align-items: center;
+          gap: 8px 16px;
+          width: 100%;
+          max-width: 160px;
+          margin-inline: auto;
         }
 
         .nfAttemptEditor {
@@ -764,18 +773,14 @@ export default function NotasFinalesPage() {
           text-align: center;
         }
 
-        .nfAttemptChip {
+        .nfAttemptNumber {
           display: inline-flex;
           align-items: center;
           justify-content: center;
-          min-width: 30px;
-          height: 30px;
-          padding: 0 9px;
-          border: 1px solid var(--border);
-          border-radius: 999px;
-          background: var(--border2);
+          min-width: 1ch;
           color: var(--text);
           font-weight: 900;
+          font-variant-numeric: tabular-nums;
         }
 
         .nfMateriaBase {
@@ -892,9 +897,12 @@ export default function NotasFinalesPage() {
             grid-template-columns: 1fr 1fr 110px;
           }
 
-          .nfAttemptsEditor,
-          .nfAttemptsRead {
+          .nfAttemptsEditor {
             gap: 6px;
+          }
+
+          .nfAttemptsRead {
+            gap: 6px 12px;
           }
 
           .nfAttemptEditor {
