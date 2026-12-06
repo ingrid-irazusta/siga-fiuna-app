@@ -4,10 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, Fragment } from "rea
 import { getSupabase } from "../../lib/supabaseClient";
 import Card from "../../components/Card";
 import { attachCurriculum, buildChanges, computeFinalNoteKpis, sameSavedNotes, visibleOpportunities, type DisplayNote, type FinalNote } from "../../lib/finalNotesModel";
-import { loadFinalNotes, saveFinalNotes, loadNoteHistory, restoreNoteChange, type NoteHistoryEntry } from "../../lib/finalNotesRepository";
+import { loadFinalNotes, saveFinalNotes } from "../../lib/finalNotesRepository";
 import { watchFinalNotes, notifyFinalNotesChanged } from "../../lib/finalNotesUpdates";
 
-const MALLA_CACHE_PREFIX = "fiuna_os_malla_cache_v1";
+import { curriculumRows, assertCurriculumIdentity } from "../../lib/finalNotesPresentation";
 
 
 interface Profile {
@@ -25,25 +25,11 @@ interface MallaItem {
 type NotaRow = DisplayNote;
 type NoteAttempt = FinalNote["attempts"][number];
 
-interface MallaCacheKeyParams {
-  carrera: string;
-  plan: string;
-  intensificacion: string;
-}
-
-type EstadoType = "SIN NOTAS" | "APROBADO" | "SIN APROBACIÓN REGISTRADA";
+type EstadoType = "PENDIENTE" | "APROBADO" | "AUN NO";
 type SaveStatus = "idle" | "saving" | "saved" | "error";
 
 function normText(s: string | null | undefined): string {
   return String(s || "").trim().toLowerCase().replace(/\s+/g, " ");
-}
-
-function safeParse<T = unknown>(raw: string | null): T | null {
-  try {
-    return JSON.parse(raw || "") as T;
-  } catch {
-    return null;
-  }
 }
 
 function prepareMallaItems(items: unknown[]): MallaItem[] {
@@ -97,23 +83,12 @@ function usaIntensificacion(carrera: string, plan: string): boolean {
   return carrera === "Ingeniería Electrónica" && plan === "2023";
 }
 
-function mallaCacheKey({
-  carrera,
-  plan,
-  intensificacion,
-}: MallaCacheKeyParams): string {
-  const baseKey = `${MALLA_CACHE_PREFIX}:${normText(carrera)}:${String(plan || "2023")}`;
-  return usaIntensificacion(carrera, plan)
-    ? `${baseKey}:${normText(intensificacion)}`
-    : baseKey;
-}
-
 function validAttempts(attempts: NoteAttempt[] | undefined): NoteAttempt[] {
   return [...(attempts || [])].sort((a, b) => a.attemptNumber - b.attemptNumber);
 }
 function estadoFromNotas(attempts: NoteAttempt[]): EstadoType {
   if (attempts.some(a => a.nota >= 2)) return "APROBADO";
-  return attempts.length ? "SIN APROBACIÓN REGISTRADA" : "SIN NOTAS";
+  return attempts.length ? "AUN NO" : "PENDIENTE";
 }
 function attemptValue(attempts: NoteAttempt[], n: number): number | string {
   return attempts.find(a => a.attemptNumber === n)?.nota ?? "";
@@ -122,53 +97,14 @@ function visibleAttemptNumbers(attempts: NoteAttempt[]): number[] {
   return visibleOpportunities(attempts);
 }
 
-function historyStateLabel(state: Record<string, unknown> | null): string {
-  if (!state) return "El registro todavía no existía.";
-  const attempts = Array.isArray(state.attempts) ? state.attempts as Record<string, unknown>[] : [];
-  const grades = attempts.map(a => `${a.attempt_number}ª oportunidad: ${a.nota}${a.deleted_at ? " (eliminada explícitamente)" : ""}`).join("; ");
-  return `${state.materia || "Materia sin identificar"}${state.optativa_nombre ? ` · Optativa: ${state.optativa_nombre}` : ""}. ${grades || "Sin notas."}`;
-}
-
-async function readMallaMaterias(
-  carrera: string,
-  plan: string,
-  intensificacion: string
-): Promise<MallaItem[]> {
-  try {
-    const cacheKey = mallaCacheKey({ carrera, plan, intensificacion });
-    const raw = localStorage.getItem(cacheKey);
-    const parsed = safeParse<{ items?: unknown[] }>(raw) || {};
-    const cachedItems = Array.isArray(parsed.items) ? parsed.items : [];
-
-    if (cachedItems.length > 0) {
-      return prepareMallaItems(cachedItems);
-    }
-
-    const url = usaIntensificacion(carrera, plan)
-      ? `/api/malla?carrera=${encodeURIComponent(carrera)}&plan=${encodeURIComponent(plan)}&intensificacion=${encodeURIComponent(intensificacion || "")}`
-      : `/api/malla?carrera=${encodeURIComponent(carrera)}&plan=${encodeURIComponent(plan)}`;
-
-    const response = await fetch(url);
-
-    const data = await response.json();
-
-    if (!response.ok || !data?.ok) {
-      console.error("Error fetching malla:", data?.error);
-      return [];
-    }
-
-    const items = Array.isArray(data.materias) ? data.materias : [];
-    const filtered = prepareMallaItems(items);
-
-    try {
-      localStorage.setItem(cacheKey, JSON.stringify({ items: filtered }));
-    } catch { }
-
-    return filtered;
-  } catch (error) {
-    console.error("Error in readMallaMaterias:", error);
-    return [];
-  }
+async function readMallaMaterias(carrera: string, plan: string, intensificacion: string): Promise<MallaItem[]> {
+  const params = new URLSearchParams({ carrera, plan });
+  if (usaIntensificacion(carrera, plan)) params.set("intensificacion", intensificacion);
+  const response = await fetch(`/api/malla?${params}`, { cache: "no-store" });
+  if (!response.ok) throw new Error("Malla no disponible");
+  const items = prepareMallaItems(assertCurriculumIdentity(await response.json(), carrera, plan, intensificacion));
+  if (!items.length) throw new Error("Malla sin materias verificables");
+  return items;
 }
 
 export default function NotasFinalesPage() {
@@ -190,7 +126,7 @@ export default function NotasFinalesPage() {
   const [baseline, setBaseline] = useState<NotaRow[]>([]);
   const [confirmedNotes, setConfirmedNotes] = useState<FinalNote[]>([]);
   const [draftConflict, setDraftConflict] = useState(false);
-  const [history, setHistory] = useState<{ noteId: string; entries: NoteHistoryEntry[]; verified: boolean } | null>(null);
+  const [profileOwner, setProfileOwner] = useState("");
   const loadedUser = useRef("");
   const editingRef = useRef(false);
   useEffect(() => { editingRef.current = isEditing; }, [isEditing]);
@@ -222,6 +158,7 @@ export default function NotasFinalesPage() {
   }, []);
 
   useEffect(() => {
+    setProfileOwner("");
     if (!userId) return;
 
     let cancelled = false;
@@ -241,6 +178,7 @@ export default function NotasFinalesPage() {
       const intensificacion = String(p.intensificacion || "").trim();
 
       setProfile({ carrera, malla: plan, ci, intensificacion });
+      setProfileOwner(userId);
     };
 
     loadProfile();
@@ -270,6 +208,7 @@ export default function NotasFinalesPage() {
               const intensificacion = String(newProfile.intensificacion || "").trim();
 
               setProfile({ carrera, malla: plan, ci, intensificacion });
+              setProfileOwner(userId);
             }
           }
         )
@@ -295,10 +234,11 @@ export default function NotasFinalesPage() {
     setRows([]);
     setBaseline([]);
     setConfirmedNotes([]);
+    setCurriculum([]);
     setDraftConflict(false);
-    setHistory(null);
+
     loadedUser.current = userId;
-    if (!userId) { setLoading(false); return; }
+    if (!userId || profileOwner !== userId || !profile.carrera) { setLoading(false); return; }
     setLoading(true);
     try {
       const [snapshot, items] = await Promise.all([
@@ -319,7 +259,7 @@ export default function NotasFinalesPage() {
     } finally {
       if (request === notesLoadRequestRef.current) setLoading(false);
     }
-  }, [profile.carrera, profile.malla, profile.intensificacion, userId]);
+  }, [profile.carrera, profile.malla, profile.intensificacion, profileOwner, userId]);
 
   useEffect(() => {
     if (editingRef.current && loadedUser.current === userId) {
@@ -331,7 +271,7 @@ export default function NotasFinalesPage() {
   }, [loadNotasFinales, userId]);
 
   useEffect(() => {
-    if (!userId || savingAll) return;
+    if (!userId || profileOwner !== userId || !profile.carrera || !curriculum.length || savingAll) return;
     let cancelled = false;
     let running = false;
     const refresh = async () => {
@@ -364,18 +304,10 @@ export default function NotasFinalesPage() {
     };
     const stop = watchFinalNotes(userId, () => { void refresh(); });
     return () => { cancelled = true; stop(); };
-  }, [userId, isEditing, savingAll, baseline, curriculum]);
+  }, [userId, profileOwner, profile.carrera, isEditing, savingAll, baseline, curriculum]);
 
-  const semestres = useMemo(() => {
-    const s = new Set<number>();
-
-    for (const r of rows) {
-      s.add(Number(r.semestre));
-    }
-
-    const arr = Array.from(s).sort((a: number, b: number) => a - b);
-    return arr.length ? arr : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-  }, [rows]);
+  const mainRows = useMemo(() => curriculumRows(rows, curriculum), [rows, curriculum]);
+  const semestres = useMemo(() => Array.from(new Set(mainRows.map(r => r.semestre))).sort((a,b) => a-b), [mainRows]);
 
   const saveAllNotesToDB = async () => {
     if (!attemptsLoadComplete || draftConflict || savingAll || !userId) return;
@@ -413,31 +345,6 @@ export default function NotasFinalesPage() {
     return { ...values, promedio: values.promedioStr };
   }, [confirmedNotes, curriculum]);
 
-  const showHistory = async (id: string) => {
-    const request = notesLoadRequestRef.current;
-    try {
-      const result = await loadNoteHistory(getSupabase(), id);
-      if (request === notesLoadRequestRef.current) setHistory({ noteId: id, ...result });
-    } catch { if (request === notesLoadRequestRef.current) setNotice("No se pudo verificar el historial."); }
-  };
-
-  const recover = async (entry: NoteHistoryEntry) => {
-    if (!history?.verified || isEditing || savingAll || !attemptsLoadComplete || !notesReady) return;
-    if (!window.confirm("Se recuperará el estado anterior al último cambio mediante una nueva revisión. El historial existente se conserva. ¿Continuar?")) return;
-    const reason = window.prompt("Motivo de la recuperación:");
-    if (!reason?.trim()) return;
-    setSavingAll(true);
-    try {
-      await restoreNoteChange(getSupabase(), entry.id, entry.revision, reason.trim());
-      notifyFinalNotesChanged(userId);
-      await loadNotasFinales();
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Recuperación no confirmada. Recargá antes de reintentar.");
-      setAttemptsLoadComplete(false);
-      setNotesReady(false);
-    } finally { setSavingAll(false); }
-  };
-
   const updateRow = (id: string, patch: Partial<NotaRow>) => {
     if (!isEditing || savingAll) return;
     setRows(prev => prev.map(r => r.id === id && !r.issues.length ? { ...r, ...patch } : r));
@@ -474,33 +381,6 @@ export default function NotasFinalesPage() {
     }, 0);
   };
 
-  const addRow = (sem: number) => {
-    if (!isEditing || savingAll) return;
-
-    const id = `extra:${Date.now()}:${Math.random().toString(16).slice(2)}`;
-
-    setRows((prev) => {
-      const next: NotaRow[] = [
-        ...prev,
-        {
-          id,
-          base: false,
-          semestre: sem,
-          materia: "",
-          attempts: [],
-          optativaNombre: null, revision: 0, persisted: false, issues: [],
-        },
-      ];
-
-      next.sort((a: NotaRow, b: NotaRow) => {
-        if ((a.semestre || 0) !== (b.semestre || 0)) return (a.semestre || 0) - (b.semestre || 0);
-        if (a.base !== b.base) return a.base ? -1 : 1;
-        return String(a.materia || "").localeCompare(String(b.materia || ""));
-      });
-
-      return next;
-    });
-  };
 
   return (
     <div className="nfWrap nfWrapWithSticky">
@@ -550,20 +430,18 @@ export default function NotasFinalesPage() {
       </div>
 
       {notice && <div className="nfLoadWarning" role="status">{notice}</div>}
-      {kpis.pendientesRevision > 0 && <div className="nfLoadWarning">{kpis.pendientesRevision} registro(s) histórico(s) pendientes de revisión. Sus notas se conservan; no se asignan automáticamente a materias de la malla. El promedio incluye todas las notas; las aprobaciones requieren identificación sin conflictos.</div>}
       <Card className="nfKpiCard">
-        <div className="muted">Indicadores de notas guardadas. {isEditing && "Los cambios del borrador no están incluidos."} Las aprobaciones manuales de Malla se mantienen independientes.</div>
         <div className="nfKpis">
           <div className="nfKpi">
             <div className="nfKpiValue">{notesReady ? kpis.promedio : "—"}</div>
-            <div className="nfKpiLabel">Promedio de notas guardadas</div>
+            <div className="nfKpiLabel">Promedio General</div>
           </div>
 
           <div className="nfKpi">
             <div className="nfKpiValue">
               {notesReady ? `${kpis.aprobadas}/${kpis.total}` : "—"}
             </div>
-            <div className="nfKpiLabel">Aprobaciones con nota registrada</div>
+            <div className="nfKpiLabel">Materias Aprobadas</div>
           </div>
 
           <div className="nfKpi">
@@ -580,28 +458,13 @@ export default function NotasFinalesPage() {
         </div>
       </Card>
 
-      {history && <Card>
-        <h3>Historial de cambios</h3>
-        <p>{history.verified ? "Cadena de revisiones consistente con el estado guardado." : "El historial no pudo verificarse. Recuperación bloqueada."}</p>
-        <p>La recuperación solo revierte el último cambio y crea una nueva revisión. Los registros excepcionales permanecen protegidos.</p>
-        {history.entries.length === 0 && <p>Sin correcciones posteriores a la copia inicial.</p>}
-        {history.entries.map(entry => <div key={entry.id}>
-          <details><summary>Revisión {entry.revision} · {new Date(entry.recorded_at).toLocaleString()} · {entry.reason}</summary>
-            <p><strong>Antes:</strong> {historyStateLabel(entry.before_state)}</p>
-            <p><strong>Después:</strong> {historyStateLabel(entry.after_state)}</p>
-          </details>
-          <button type="button" className="btnSoft" disabled={!history.verified || !entry.before_state || isEditing || savingAll || !notesReady || !attemptsLoadComplete || confirmedNotes.find(n => n.id === history.noteId)?.revision !== entry.revision || !!confirmedNotes.find(n => n.id === history.noteId)?.issues.length} onClick={() => { void recover(entry); }}>Recuperar estado anterior</button>
-        </div>)}
-        <button type="button" className="btnSoft" onClick={() => setHistory(null)}>Cerrar historial</button>
-      </Card>}
-
       {semestres.map((sem) => {
-        const list = rows.filter((r) => Number(r.semestre) === sem);
+        const list = mainRows.filter((r) => Number(r.semestre) === sem);
 
         return (
           <div key={sem} className="nfSemBlock">
             <div className="nfSemHeaderRow">
-              <div className="nfSemHeader">{sem === 0 ? "Historial fuera de la malla / pendiente de identificación" : `${sem}° SEMESTRE`}</div>
+              <div className="nfSemHeader">{sem}° SEMESTRE</div>
             </div>
 
             <Card>
@@ -623,7 +486,6 @@ export default function NotasFinalesPage() {
                         {r.base || r.persisted ? (
                           <div className="nfMateriaWrap">
                             <span className="nfMateriaBase">{r.materia || "Registro histórico sin materia identificada"}</span>
-                            {r.persisted && <button type="button" className="btnSoft" disabled={savingAll} onClick={() => { void showHistory(r.id); }}>Ver historial</button>}
                             {r.issues.length > 0 && <span className="nfLoadWarning">Revisión pendiente · registro conservado por separado</span>}
 
                             {isOptativa && (
@@ -701,12 +563,12 @@ export default function NotasFinalesPage() {
                                 key={attempt.attemptNumber}
                                 title={`Oportunidad ${attempt.attemptNumber}`}
                               >
-                                {attempt.attemptNumber}ª: {attempt.nota}
+                                {attempt.nota}
                               </span>
                             ))}
                           </div>
                         ) : (
-                          <span className="muted">Sin notas</span>
+                          <span className="muted">{r.issues.length ? "Revisión pendiente" : "Sin notas"}</span>
                         )}
                       </div>
 
@@ -714,10 +576,10 @@ export default function NotasFinalesPage() {
                         <div
                           className={
                             "nfEstado " +
-                            (estado === "APROBADO" ? "ok" : estado === "SIN APROBACIÓN REGISTRADA" ? "bad" : "pend")
+                            (estado === "APROBADO" ? "ok" : estado === "AUN NO" ? "bad" : "pend")
                           }
                         >
-                            {r.issues.length ? "REVISIÓN PENDIENTE" : estado}
+                            {estado}
                         </div>
                       </div>
                     </Fragment>
@@ -725,13 +587,7 @@ export default function NotasFinalesPage() {
                 })}
               </div>
 
-              {isEditing && (
-                <div className="nfAddRow">
-                  <button type="button" className="btnSoft" disabled={savingAll} onClick={() => addRow(sem)}>
-                    ➕ Agregar fila
-                  </button>
-                </div>
-              )}
+
             </Card>
           </div>
         );
