@@ -171,14 +171,9 @@ async function computeNotasKpis(
       // ignore, fallback below
     }
 
-    // Fallback: si no se pudo obtener la malla, usar las materias que el usuario tiene en student_courses
+    // Sin malla vigente no sustituirla por las materias del ciclo activo.
     if (materiasMallaSet.size === 0) {
-      const { data: courses, error: coursesError } = await supabase
-        .from("student_courses")
-        .select("materia")
-        .eq("user_id", userId);
-      if (coursesError || !Array.isArray(courses)) throw new Error("No se pudo verificar la lista de materias para los indicadores.");
-      for (const c of courses || []) materiasMallaSet.add(String(c.materia || ""));
+      throw new Error("No se pudo verificar la malla vigente para los indicadores.");
     }
 
     return { ...computeFinalNoteKpis(snapshot.notes, [...materiasMallaSet]), error: false, archiveWarning: snapshot.archiveWarning };
@@ -1379,7 +1374,7 @@ export default function Page() {
             <div style={{ display: "grid", gap: 10 }}>
               {notasKpis.archiveWarning && <div role="status">El archivo histórico requiere revisión. Se muestran las notas vigentes del modelo nuevo.</div>}
               {notasKpis.error && <div role="status">No se pudieron verificar las notas. Recargá para consultar los indicadores.</div>}
-              {notasKpis.pendientesRevision > 0 && <div role="status">Hay {notasKpis.pendientesRevision} registro(s) histórico(s) pendientes de identificación o revisión. El promedio incluye sus notas; las aprobaciones requieren una materia identificada sin conflictos.</div>}
+              {notasKpis.pendientesRevision > 0 && <div role="status">Hay {notasKpis.pendientesRevision} registro(s) histórico(s) pendientes de identificación o revisión. Se conservan sin cambios y se excluyen del promedio y las aprobaciones.</div>}
               <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between" }}>
                 <div style={{ fontWeight: 900, color: "var(--text)" }}>Materias aprobadas</div>
                 <div style={{ fontWeight: 950, fontSize: 18 }}>{notasKpis.error ? "—" : `${notasKpis.aprobadas}/${notasKpis.total}`}</div>

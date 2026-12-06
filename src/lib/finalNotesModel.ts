@@ -112,10 +112,11 @@ export function buildChanges(original: FinalNote[], edited: FinalNote[], newId: 
 
 export function computeFinalNoteKpis(notes: FinalNote[], curriculum: string[]) {
   const checked = historicalIssues(notes);
-  const grades = checked.flatMap(n => n.attempts.map(a => a.nota));
   const subjects = new Set(curriculum.filter(n => n.trim()));
+  const eligible = checked.filter(n => !n.issues.length && subjects.has(n.materia));
+  const grades = eligible.flatMap(n => n.attempts.map(a => a.nota));
   const normalizedSubjects = new Set([...subjects].map(normalizeSubject));
-  const approved = new Set(checked.filter(n => !n.issues.length && subjects.has(n.materia) && n.attempts.some(a => a.nota >= 2)).map(n => n.materia));
+  const approved = new Set(eligible.filter(n => n.attempts.some(a => a.nota >= 2)).map(n => n.materia));
   const total = subjects.size;
   return { promedioStr: grades.length ? (grades.reduce((a,b) => a+b, 0) / grades.length).toFixed(2).replace(".", ",") : "0,00",
     aprobadas: approved.size, total, progresoPct: total ? approved.size / total * 100 : 0,
