@@ -109,13 +109,13 @@ function defaultRows(withLab: boolean): Row[] {
     {
       rid: "g_talleres",
       isGroup: true,
-      label: "Talleres",
+      label: "",
       peso: 0,
       min: 0,
       pct: 0,
       children: [
-        { rid: "t1", label: "Taller 1", peso: 0, pct: 0 },
-        { rid: "t2", label: "Taller 2", peso: 0, pct: 0 },
+        { rid: "t1", label: "", peso: 0, pct: 0 },
+        { rid: "t2", label: "", peso: 0, pct: 0 },
       ],
     },
   ];
@@ -124,15 +124,29 @@ function defaultRows(withLab: boolean): Row[] {
     base.push({
       rid: "g_labs",
       isGroup: true,
-      label: "Laboratorios",
+      label: "",
       peso: 0,
       min: 0,
       pct: 0,
-      children: [{ rid: "lab1", label: "Lab 1", peso: 0, pct: 0 }],
+      children: [{ rid: "lab1", label: "", peso: 0, pct: 0 }],
     });
   }
 
   return base;
+}
+
+// Empty is presentation state only; persisted values (including zero) stay explicit.
+function ProcessNumberInput({ fresh, value, onChange, ...props }: Omit<React.InputHTMLAttributes<HTMLInputElement>, "value"> & { fresh: boolean; value: string | number }) {
+  const [empty, setEmpty] = useState(fresh && Number(value) === 0);
+  useEffect(() => { if (!fresh) setEmpty(false); }, [fresh]);
+  return <input {...props} value={empty && Number(value) === 0 ? "" : value}
+    onFocus={event => event.currentTarget.select()}
+    onChange={event => { setEmpty(event.target.value === ""); onChange?.(event); }} />;
+}
+
+function isNewProcessField(item: CourseItem, rid: string): boolean {
+  const saved = (item.stored?.process_data as { rows?: Row[] } | undefined)?.rows;
+  return !Array.isArray(saved) || !saved.some((row: Row) => row.rid === rid || row.children?.some(child => child.rid === rid));
 }
 
 // ============= MAIN COMPONENT =============
@@ -154,6 +168,7 @@ export default function ProcesoPage() {
   const [dirtyItems, setDirtyItems] = useState<Record<string, boolean>>({});
   const [savingItemId, setSavingItemId] = useState<string | null>(null);
   const [processSaveError, setProcessSaveError] = useState("");
+  const [labelValidation, setLabelValidation] = useState<Record<string, boolean>>({});
   const [loadError, setLoadError] = useState("");
   const [writeReady, setWriteReady] = useState(false);
   const processRestricted = maintenance.isRestricted && (process.env.NEXT_PUBLIC_ACADEMIC_EDIT_V2 !== "true" || !writeReady);
@@ -362,6 +377,7 @@ export default function ProcesoPage() {
   };
   const startEditing = (it: CourseItem) => {
     if (!writeReady || loadError || processRestricted || it.warning || pendingSave.current) return;
+    setLabelValidation(previous => ({ ...previous, [it.id]: false }));
     setDraftRowsById((prev) => ({
       ...prev,
       [it.id]: cloneRowsDeep(it.rows),
@@ -393,6 +409,17 @@ export default function ProcesoPage() {
     const current = items.find(it => it.id === id);
     const draft = draftRowsById[id];
     if (!userId || !current || !draft || saveLock.current || !writeReady || loadError || processRestricted || current.warning) return;
+    const missing = draft.flatMap(row => [row, ...(row.children ?? [])]).filter(row => !row.label.trim());
+    if (missing.length) {
+      setLabelValidation(previous => ({ ...previous, [id]: true }));
+      requestAnimationFrame(() => {
+        const input = Array.from(document.querySelectorAll<HTMLInputElement>("input[data-process-label]"))
+          .find(element => element.dataset.processItem === id && element.dataset.processLabel === missing[0].rid);
+        input?.scrollIntoView({ behavior: "smooth", block: "center" });
+        input?.focus({ preventScroll: true });
+      });
+      return;
+    }
     if (!dirtyItems[id] && !pendingSave.current) { cancelEditing(id); return; }
     if (pendingSave.current && pendingSave.current.item.id !== id) return;
     saveLock.current = true;
@@ -912,13 +939,13 @@ export default function ProcesoPage() {
                           style={{
                             padding: "8px 12px",
                             borderBottom: "1px solid var(--border)",
-                            background: "rgba(220,38,38,0.10)",
-                            color: "rgba(220,38,38,0.95)",
+                            background: "var(--border2)",
+                            color: "var(--muted)",
                             fontWeight: 900,
                             fontSize: 12,
                           }}
                         >
-                          ⚠️ La suma de PESO debe ser 100. Ahora es: {pesoTotal}
+                          Ponderación en configuración: {pesoTotal} de 100. Completá los pesos para evaluar los requisitos.
                         </div>
                       )}
 
@@ -1020,14 +1047,18 @@ export default function ProcesoPage() {
                                     }}
                                   >
                                     <td style={{ padding: "4px 6px", textAlign: "left" }}>
-                                      {isP || !isEditing ? (
+                                      {(isP && !!it.rows.find(original => original.rid === r.rid)?.label.trim()) || !isEditing ? (
                                         <div style={{ fontWeight: 900, padding: "4px 6px" }}>
                                           {String(r?.label ?? "")}
                                         </div>
                                       ) : (
-                                        <input
+                                        <div><input
                                           className="input numMini"
                                           value={String(r?.label ?? "")}
+                                          data-process-label={r.rid}
+                                          data-process-item={it.id}
+                                          aria-invalid={!!labelValidation[it.id] && !r.label.trim()}
+                                          aria-describedby={labelValidation[it.id] && !r.label.trim() ? `label-error-${it.id}-${r.rid}` : undefined}
                                           onChange={(e) =>
                                             updateDraftRow(it.id, r.rid, { label: e.target.value })
                                           }
@@ -1035,13 +1066,14 @@ export default function ProcesoPage() {
                                             width: "100%",
                                             padding: "4px 6px",
                                             fontWeight: 900,
+                                            borderColor: labelValidation[it.id] && !r.label.trim() ? "#dc2626" : undefined,
                                           }}
-                                        />
+                                        />{labelValidation[it.id] && !r.label.trim() && <div id={`label-error-${it.id}-${r.rid}`} role="alert" style={{ color: "#dc2626", fontSize: 12 }}>Completá el nombre.</div>}</div>
                                       )}
                                     </td>
 
                                     <td style={{ padding: "4px 6px", textAlign: "center" }}>
-                                      <input
+                                      <ProcessNumberInput fresh={isNewProcessField(it, r.rid)} placeholder="0"
                                         className="input numMini"
                                         type="number"
                                         min={0}
@@ -1074,7 +1106,7 @@ export default function ProcesoPage() {
                                       {isP ? (
                                         <span style={{ opacity: 0.6 }}> </span>
                                       ) : (
-                                        <input
+                                        <ProcessNumberInput fresh={isNewProcessField(it, r.rid)} placeholder="0"
                                           className="input numMini"
                                           type="number"
                                           min={0}
@@ -1097,7 +1129,7 @@ export default function ProcesoPage() {
                                     </td>
 
                                     <td style={{ padding: "4px 6px", textAlign: "center" }}>
-                                      <input
+                                      <ProcessNumberInput fresh={isNewProcessField(it, r.rid)} placeholder="0"
                                         className="input numMini"
                                         type="number"
                                         min={0}
@@ -1218,9 +1250,13 @@ export default function ProcesoPage() {
                                           }}
                                         >
                                           <span className="muted"> </span>
-                                          <input
+                                          <div style={{ width: "100%" }}><input
                                             className="input numMini"
                                             value={String(k?.label ?? "")}
+                                            data-process-label={k.rid}
+                                            data-process-item={it.id}
+                                            aria-invalid={!!labelValidation[it.id] && !k.label.trim()}
+                                            aria-describedby={labelValidation[it.id] && !k.label.trim() ? `label-error-${it.id}-${k.rid}` : undefined}
                                             disabled={!isEditing}
                                             onChange={(e) => {
                                               updateDraftChild(it.id, r.rid, k.rid, {
@@ -1231,15 +1267,16 @@ export default function ProcesoPage() {
                                               width: "100%",
                                               padding: "4px 6px",
                                               fontWeight: 800,
+                                              borderColor: labelValidation[it.id] && !k.label.trim() ? "#dc2626" : undefined,
                                               opacity: !isEditing ? 0.7 : 1,
                                               cursor: !isEditing ? "not-allowed" : "text",
                                             }}
-                                          />
+                                          />{isEditing && labelValidation[it.id] && !k.label.trim() && <div id={`label-error-${it.id}-${k.rid}`} role="alert" style={{ color: "#dc2626", fontSize: 12 }}>Completá el nombre.</div>}</div>
                                         </div>
                                       </td>
 
                                       <td style={{ padding: "4px 6px", textAlign: "center" }}>
-                                        <input
+                                        <ProcessNumberInput fresh={isNewProcessField(it, k.rid)} placeholder="0"
                                           className="input numMini"
                                           type="number"
                                           min={0}
@@ -1269,7 +1306,7 @@ export default function ProcesoPage() {
                                       </td>
 
                                       <td style={{ padding: "4px 6px", textAlign: "center" }}>
-                                        <input
+                                        <ProcessNumberInput fresh={isNewProcessField(it, k.rid)} placeholder="0"
                                           className="input numMini"
                                           type="number"
                                           min={0}

@@ -28,7 +28,7 @@ export function readProcessData(value: unknown): { data: unknown; rows: ProcessR
   const rows: ProcessRow[] = [];
   const ids = new Set<string>();
   const base = (r: unknown) => {
-    if (!object(r) || typeof r.rid !== "string" || !r.rid.trim() || typeof r.label !== "string" || !r.label.trim() || ids.has(r.rid)) return null;
+    if (!object(r) || typeof r.rid !== "string" || !r.rid.trim() || typeof r.label !== "string" || ids.has(r.rid)) return null;
     ids.add(r.rid);
     const peso = numeric(r.peso, 999), pct = numeric(r.pct, 100);
     return peso === null || pct === null ? null : { ...r, rid: r.rid, label: r.label, peso, pct };
@@ -92,7 +92,12 @@ export function reconcileProcesses(courses: StoredRow[], processes: StoredRow[],
   return items;
 }
 
+export function missingProcessLabels(rows: ProcessRow[]): string[] {
+  return rows.flatMap(row => [row, ...(row.children ?? [])]).filter(row => !row.label.trim()).map(row => row.rid);
+}
+
 export function processDataForSave(item: SafeProcessItem, rows: ProcessRow[]): Record<string, unknown> {
+  if (missingProcessLabels(rows).length) throw new Error("Completá los nombres de las instancias y subinstancias antes de guardar.");
   if (item.unresolved || (item.stored && readProcessData(item.stored.process_data).adapted)) throw new Error("La adaptación histórica es exclusivamente de lectura.");
   if (item.warning) throw new Error(item.warning);
   // Preserve unknown legacy fields and original ID; update only edited rows.
